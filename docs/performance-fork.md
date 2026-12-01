@@ -233,6 +233,23 @@ program used the segment heap. This is a setting of the program that loads the
 library, not of the library itself: see
 [the Autopsy fork's notes](https://github.com/Override-6/autopsy/blob/perf/overhaul/docs/performance-fork.md).
 
+## 7. An unknown type no longer replaces a type
+
+**Problem.** `AbstractFile.save()` writes the changed fields of an object that
+may have been read long before. During ingest, Recent Activity saved
+`application/x-brotli` on a file, and file type detection, holding an older
+copy of the record, then saved `application/octet-stream` over it. In one test
+run, 10 of 20 such files lost their type.
+
+**Change.** Saving `application/octet-stream`, which means that the type is
+unknown, only fills in a missing or empty MIME type. The database decides this
+in the update itself, so the order and timing of the two saves do not matter.
+Any other type is saved as before. A caller can no longer use `save()` to set a
+typed file back to unknown.
+
+**Checked.** A test saving through two copies of a record failed before the
+change and passes after it, and the next complete run kept all 20 types.
+
 ## Verification
 
 - **Same content.** The case database of the original code and of the new code

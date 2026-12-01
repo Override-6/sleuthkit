@@ -12,6 +12,8 @@
 >   not wait for writers (`-Dtsk.sqlite.concurrentReads=false` turns it off).
 > - Finding a file by name uses a new index on the lower case name, which is
 >   also added to existing SQLite cases when they are opened.
+> - Saving a file with the type `application/octet-stream` (unknown) no longer
+>   replaces a type it already has.
 >
 > On one 27 GB E01 test image, adding it to a case went from 162 s to 42 s with
 > the same database content apart from object ID numbering. Measurements,
