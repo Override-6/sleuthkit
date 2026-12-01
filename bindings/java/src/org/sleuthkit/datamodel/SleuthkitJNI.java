@@ -586,13 +586,14 @@ public class SleuthkitJNI {
 						runAddImgNat(tskAutoDbPointer, deviceId, imageHandle, image.getId(), timeZone, imageWriterPath);
 					}
 				} finally {
-					// finishAddImageProcess() is declared to throw TskCoreException - if it does,
-					// the nested finally below still guarantees releaseTSKReadLock() runs. Without
-					// it, a failure here would leave tskLock's read lock held forever: it is
-					// static/JVM-wide, gating every native TSK call across every open case, so one
-					// failed add-image run could wedge the whole process, not just this case.
+					// Each step runs even if the one before it fails. The read lock gates
+					// every native TSK call in the process, so it must not be left held.
 					try {
-						finishAddImageProcess();
+						try {
+							finishAddImageProcess();
+						} finally {
+							dbHelper.close();
+						}
 					} finally {
 						releaseTSKReadLock();
 					}

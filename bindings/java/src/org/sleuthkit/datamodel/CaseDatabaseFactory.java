@@ -35,6 +35,9 @@ import org.sleuthkit.datamodel.SQLHelper.SQLiteHelper;
  * Creates a SQLite or PostgreSQL case database.
  */
 class CaseDatabaseFactory {
+
+	// SQLite only: used to find files by name
+	static final String SQLITE_FILE_NAME_INDEX = "CREATE INDEX IF NOT EXISTS tsk_files_lower_name_index ON tsk_files(lower(name))"; //NON-NLS
 	
 	private static final Logger logger = Logger.getLogger(CaseDatabaseFactory.class.getName());
 	private final SQLHelper dbQueryHelper;
@@ -974,6 +977,8 @@ class CaseDatabaseFactory {
 				// The PostgreSQL variant of this index is partial on analysis_result_id IS NOT
 				// NULL. SQLite is kept full here for consistency with the indexes above.
 				stmt.execute("CREATE INDEX tsk_notes_ar_index ON tsk_notes(analysis_result_id)");
+
+				stmt.execute(SQLITE_FILE_NAME_INDEX);
 			} catch (SQLException ex) {
 				throw new TskCoreException("Error performing SQLite post table initialization", ex);
 			}

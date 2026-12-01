@@ -1,3 +1,26 @@
+> **This is a performance fork** of `sleuthkit-4.15.0` (branch
+> `develop-4.1x`). It is used by the
+> [Autopsy performance fork](https://github.com/Override-6/autopsy/tree/develop),
+> whose `build.ps1` builds it automatically.
+>
+> - Several threads can read and decompress the same E01 image at once.
+> - E01 reads go through a block cache (256 MB per open image by default;
+>   `TSK_IMG_CACHE_MB` changes it, `0` disables it).
+> - Adding an image to an SQLite case database uses bulk inserts, a writer
+>   thread and larger transactions.
+> - SQLite case databases on local disks use write-ahead logging, so readers do
+>   not wait for writers (`-Dtsk.sqlite.concurrentReads=false` turns it off).
+> - Finding a file by name uses a new index on the lower case name, which is
+>   also added to existing SQLite cases when they are opened.
+> - Saving a file with the type `application/octet-stream` (unknown) no longer
+>   replaces a type it already has.
+>
+> On one 27 GB E01 test image, adding it to a case went from 162 s to 42 s with
+> the same database content apart from object ID numbering. Measurements,
+> design choices, costs and limits are in
+> [docs/performance-fork.md](docs/performance-fork.md). Built and tested on
+> Windows x64 only; the Sleuth Kit test suites have not been run.
+
 [![Build Status](https://travis-ci.org/sleuthkit/sleuthkit.svg?branch=develop)](https://travis-ci.org/sleuthkit/sleuthkit)
 
 [![Build status](https://ci.appveyor.com/api/projects/status/8f7ljj8s2lh5sqfv?svg=true)](https://ci.appveyor.com/project/bcarrier/sleuthkit)

@@ -52,6 +52,8 @@ import org.sleuthkit.datamodel.TskData.TSK_FS_NAME_TYPE_ENUM;
  */
 public abstract class AbstractFile extends AbstractContent {
 
+	private static final String UNKNOWN_MIME_TYPE = "application/octet-stream"; //NON-NLS
+
 	protected final TskData.TSK_DB_FILES_TYPE_ENUM fileType;
 	protected final TSK_FS_NAME_TYPE_ENUM dirType;
 	protected final TSK_FS_META_TYPE_ENUM metaType;
@@ -1481,7 +1483,16 @@ public abstract class AbstractFile extends AbstractContent {
 
 		String updateSql = "";
 		if (mimeTypeDirty) {
-			updateSql = "mime_type = '" + this.getMIMEType() + "'";
+			if (UNKNOWN_MIME_TYPE.equals(this.getMIMEType())) {
+				/*
+				 * Saying that a type is unknown never replaces a type. This
+				 * object may have been loaded before something else saved one,
+				 * so only the database can tell.
+				 */
+				updateSql = "mime_type = COALESCE(NULLIF(mime_type, ''), '" + UNKNOWN_MIME_TYPE + "')"; //NON-NLS
+			} else {
+				updateSql = "mime_type = '" + this.getMIMEType() + "'";
+			}
 		}
 		if (md5HashDirty) {
 			if (!updateSql.isEmpty()) {

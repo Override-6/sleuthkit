@@ -33,6 +33,15 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.sql.ResultSet;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.sleuthkit.datamodel.OsAccountManager.NotUserSIDException;
@@ -63,16 +72,36 @@ class TskCaseDbBridge {
     private final Map<String, OsAccount> ownerIdToAccountMap = new HashMap<>();
 	
     private static final long BATCH_FILE_THRESHOLD = 500;
+    /*
+     * SQLite writes a changed index page once per transaction, so loading an
+     * image in few large transactions is much faster than in many small ones.
+     */
+    private static final long SQLITE_BATCH_FILE_THRESHOLD = 10000;
+    private static final int SQLITE_PAGE_CACHE_KB = 64 * 1024;
+    private final long fileBatchSize;
     private final Queue<FileInfo> batchedFiles = new LinkedList<>();
     private final Queue<LayoutRangeInfo> batchedLayoutRanges = new LinkedList<>();
     private final List<Long> layoutFileIds = new ArrayList<>();
     private final Map<Long, VirtualDirectory> unallocFileDirs = new HashMap<>();
     
+    /*
+     * Batches of files are written to the database by a separate thread, so
+     * that the native code can parse the next files meanwhile. All other
+     * database work waits for that thread first (waitForWriter()), which also
+     * makes the maps above safe to use from both threads.
+     */
+    private static final int MAX_PENDING_BATCHES = 4;
+    private final Semaphore pendingBatches = new Semaphore(MAX_PENDING_BATCHES);
+    private final AtomicBoolean writeFailed = new AtomicBoolean(false);
+    private ExecutorService writer;
+    private Future<?> lastWrite;
+
     TskCaseDbBridge(SleuthkitCase caseDb, AddDataSourceCallbacks addDataSourceCallbacks, Host host) {
         this.caseDb = caseDb;
         this.addDataSourceCallbacks = addDataSourceCallbacks;
 		imageHost = host;
         trans = null;
+        fileBatchSize = caseDb.getDatabaseType() == TskData.DbType.SQLITE ? SQLITE_BATCH_FILE_THRESHOLD : BATCH_FILE_THRESHOLD;
     }
     
     /**
@@ -112,9 +141,89 @@ class TskCaseDbBridge {
      * Add any remaining files to the database.
      */
     void finish() {
-        addBatchedFilesToDb();
+        flushBatchedFiles();
         addBatchedLayoutRangesToDb();
         processLayoutFiles();
+    }
+
+    /**
+     * Waits for pending writes and stops the writer thread. Safe to call more
+     * than once, and must be called even if the add image process was
+     * cancelled or failed.
+     */
+    void close() {
+        waitForWriter();
+        if (writer != null) {
+            writer.shutdown();
+            writer = null;
+        }
+    }
+
+    /**
+     * Hands the files collected so far to the writer thread. Blocks while too
+     * many batches are waiting to be written.
+     */
+    private void submitBatchedFiles() {
+        if (batchedFiles.isEmpty()) {
+            return;
+        }
+        List<FileInfo> batch = new ArrayList<>(batchedFiles);
+        batchedFiles.clear();
+        if (writer == null) {
+            writer = Executors.newSingleThreadExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "tsk-add-image-writer"); //NON-NLS
+                thread.setDaemon(true);
+                return thread;
+            });
+        }
+        pendingBatches.acquireUninterruptibly();
+        lastWrite = writer.submit(() -> {
+            try {
+                if (addBatchOfFilesToDb(batch) != 0) {
+                    writeFailed.set(true);
+                }
+            } finally {
+                pendingBatches.release();
+            }
+        });
+    }
+
+    /**
+     * Waits until the writer thread has written everything handed to it.
+     */
+    private void waitForWriter() {
+        if (lastWrite == null) {
+            return;
+        }
+        boolean interrupted = false;
+        while (true) {
+            try {
+                lastWrite.get();
+                break;
+            } catch (InterruptedException ex) {
+                interrupted = true;
+            } catch (ExecutionException ex) {
+                logger.log(Level.SEVERE, "Error writing files to the database", ex);
+                writeFailed.set(true);
+                break;
+            }
+        }
+        lastWrite = null;
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Writes the files collected so far and waits for them to be in the
+     * database.
+     *
+     * @return 0 if successful, -1 if a batch could not be written
+     */
+    private long flushBatchedFiles() {
+        submitBatchedFiles();
+        waitForWriter();
+        return writeFailed.getAndSet(false) ? -1 : 0;
     }
     
     /**
@@ -139,6 +248,7 @@ class TskCaseDbBridge {
     long addImageInfo(int type, long ssize, String timezone, 
             long size, String md5, String sha1, String sha256, String deviceId, 
             String collectionDetails, String[] paths) {    
+        waitForWriter();
         try {
             beginTransaction();
             long objId = addImageToDb(TskData.TSK_IMG_TYPE_ENUM.valueOf(type), ssize, size,
@@ -162,6 +272,7 @@ class TskCaseDbBridge {
 	 * @param details The details
 	 */
 	void addAcquisitionDetails(long imgId, String details) {
+        waitForWriter();
         try {
             beginTransaction();
             caseDb.setAcquisitionDetails(imgId, details, trans);
@@ -184,6 +295,7 @@ class TskCaseDbBridge {
      * @return The object ID of the new volume system or -1 if an error occurred
      */
     long addVsInfo(long parentObjId, int vsType, long imgOffset, long blockSize) {
+        waitForWriter();
         try {
             beginTransaction();
             VolumeSystem vs = caseDb.addVolumeSystem(parentObjId, TskData.TSK_VS_TYPE_ENUM.valueOf(vsType), imgOffset, blockSize, trans);
@@ -212,6 +324,7 @@ class TskCaseDbBridge {
      */
     long addVolume(long parentObjId, long addr, long start, long length, String desc,
             long flags) {
+        waitForWriter();
         try {
             beginTransaction();
             Volume vol = caseDb.addVolume(parentObjId, addr, start, length, desc, flags, trans);
@@ -235,6 +348,7 @@ class TskCaseDbBridge {
      * @return The object ID of the new pool or -1 if an error occurred
      */
     long addPool(long parentObjId, int poolType) {
+        waitForWriter();
         try {
             beginTransaction();
             Pool pool = caseDb.addPool(parentObjId, TskData.TSK_POOL_TYPE_ENUM.valueOf(poolType), trans);
@@ -264,6 +378,7 @@ class TskCaseDbBridge {
      */
     long addFileSystem(long parentObjId, long imgOffset, int fsType, long blockSize, long blockCount,
             long rootInum, long firstInum, long lastInum) {
+        waitForWriter();
         try {
             beginTransaction();
             FileSystem fs = caseDb.addFileSystem(parentObjId, imgOffset, TskData.TSK_FS_TYPE_ENUM.valueOf(fsType), blockSize, blockCount,
@@ -347,11 +462,13 @@ class TskCaseDbBridge {
         
         // Add the current files to the database if we've exceeded the threshold or if we
         // have the root folder.
-        if ((fsObjId == parentObjId)
-                || (batchedFiles.size() > BATCH_FILE_THRESHOLD)) {
-            return addBatchedFilesToDb();
+        if (fsObjId == parentObjId) {
+            return flushBatchedFiles();
         }
-        return 0;
+        if (batchedFiles.size() > fileBatchSize) {
+            submitBatchedFiles();
+        }
+        return writeFailed.getAndSet(false) ? -1 : 0;
     }
     
     /**
@@ -359,13 +476,13 @@ class TskCaseDbBridge {
      * 
      * @return 0 if successful, -1 if not
      */
-    private long addBatchedFilesToDb() {
+    private long addBatchOfFilesToDb(List<FileInfo> batch) {
         List<Long> newObjIds = new ArrayList<>();
         try {
 			
 			// loop through the batch, and make sure owner accounts exist for all the files in the batch.
 			// If not, create accounts.
-			Iterator<FileInfo> it = batchedFiles.iterator();
+			Iterator<FileInfo> it = batch.iterator();
 
 			while (it.hasNext()) {
 				FileInfo fileInfo = it.next();
@@ -406,9 +523,37 @@ class TskCaseDbBridge {
 			
 			
 					
-            beginTransaction();
-            FileInfo fileInfo;
-            while ((fileInfo = batchedFiles.poll()) != null) {
+            if (caseDb.getDatabaseType() != TskData.DbType.SQLITE || !addFilesInBulk(batch, newObjIds)) {
+                beginTransaction();
+                insertFiles(batch, newObjIds, null, null);
+                commitTransaction();
+            }
+            try {
+                addDataSourceCallbacks.onFilesAdded(newObjIds);
+			} catch (Exception ex) {
+                // Exception firewall to prevent unexpected return to the native code
+                logger.log(Level.SEVERE, "Unexpected error from files added callback", ex);
+            }
+        } catch (Throwable ex) {
+            logger.log(Level.SEVERE, "Error adding batched files to database", ex);
+            revertTransaction();
+            return -1;
+        }
+        return 0;
+    }
+    
+    /**
+     * Inserts the files of a batch in the open transaction.
+     *
+     * @param batch     The files.
+     * @param newObjIds Receives the object IDs to send on to ingest.
+     * @param bulk      Collects the rows for a bulk insert, or null to insert
+     *                  the files one at a time.
+     * @param undo      Receives the actions that revert the changes to the
+     *                  caches, or null.
+     */
+    private void insertFiles(List<FileInfo> batch, List<Long> newObjIds, BulkFileInsert bulk, List<Runnable> undo) throws SQLException {
+        for (FileInfo fileInfo : batch) {
                 long computedParentObjId = fileInfo.parentObjId;
                 try {
                     // If we weren't given the parent object ID, look it up
@@ -438,7 +583,9 @@ class TskCaseDbBridge {
 						fileInfo.metaType = TskData.TSK_FS_META_TYPE_ENUM.TSK_FS_META_TYPE_DIR.getValue();
 					}
 					
-                    long objId = addFileToDb(computedParentObjId, 
+                    long objId;
+                    if (bulk == null) {
+                        objId = addFileToDb(computedParentObjId, 
                         fileInfo.fsObjId, fileInfo.dataSourceObjId,
                         fileInfo.fsType,
                         fileInfo.attrType, fileInfo.attrId, fileInfo.name,
@@ -450,6 +597,9 @@ class TskCaseDbBridge {
                         null, TskData.FileKnown.UNKNOWN,
                         fileInfo.escaped_path, fileInfo.extension, fileInfo.ownerUid, ownerAccountObjId,
                         false, trans);
+                    } else {
+                        objId = bulk.add(computedParentObjId, fileInfo, ownerAccountObjId);
+                    }
                     if (fileInfo.fsObjId != fileInfo.parentObjId) {
                         // Add new file ID to the list to send to ingest unless it is the root folder
                         newObjIds.add(objId);
@@ -457,7 +607,11 @@ class TskCaseDbBridge {
 
                     // If we're adding the root directory for the file system, cache it
                     if (fileInfo.parentObjId == fileInfo.fsObjId) {
-                        fsIdToRootDir.put(fileInfo.fsObjId, objId);
+                        Long previous = fsIdToRootDir.put(fileInfo.fsObjId, objId);
+                        if (undo != null) {
+                            Long fsId = fileInfo.fsObjId;
+                            undo.add(() -> restore(fsIdToRootDir, fsId, previous));
+                        }
                     }
 
                     // If the file is a directory, cache the object ID.
@@ -468,7 +622,10 @@ class TskCaseDbBridge {
                             && ! fileInfo.name.equals("..")) {
                         String dirName = fileInfo.escaped_path + fileInfo.name;
                         ParentCacheKey key = new ParentCacheKey(fileInfo.fsObjId, fileInfo.metaAddr, fileInfo.seq, dirName);
-                        parentDirCache.put(key, objId);
+                        Long previous = parentDirCache.put(key, objId);
+                        if (undo != null) {
+                            undo.add(() -> restore(parentDirCache, key, previous));
+                        }
                     }
                 } catch (TskCoreException ex) {
                     if (computedParentObjId > 0) {
@@ -481,21 +638,124 @@ class TskCaseDbBridge {
                     }
                 }
             }
-            commitTransaction();
-            try {
-                addDataSourceCallbacks.onFilesAdded(newObjIds);
-			} catch (Exception ex) {
-                // Exception firewall to prevent unexpected return to the native code
-                logger.log(Level.SEVERE, "Unexpected error from files added callback", ex);
-            }
-        } catch (Throwable ex) {
-            logger.log(Level.SEVERE, "Error adding batched files to database", ex);
-            revertTransaction();
-            return -1;
-        }
-        return 0;
     }
-    
+
+    private static <K> void restore(Map<K, Long> map, K key, Long previous) {
+        if (previous == null) {
+            map.remove(key);
+        } else {
+            map.put(key, previous);
+        }
+    }
+
+    /**
+     * Inserts a batch of files with JDBC batches in one transaction. SQLite
+     * only.
+     *
+     * @return False if it failed and nothing was written, so that the files
+     *         should be inserted one at a time (which skips only the files
+     *         that fail).
+     */
+    private boolean addFilesInBulk(List<FileInfo> batch, List<Long> newObjIds) {
+        List<Runnable> undo = new ArrayList<>();
+        BulkFileInsert bulk;
+        try {
+            beginTransaction();
+            bulk = new BulkFileInsert(trans.getConnection());
+            insertFiles(batch, newObjIds, bulk, undo);
+            bulk.execute();
+            commitTransaction();
+        } catch (SQLException | TskCoreException | RuntimeException ex) {
+            logger.log(Level.WARNING, "Bulk insert of files failed, adding them one at a time", ex);
+            revertTransaction();
+            for (int i = undo.size() - 1; i >= 0; i--) {
+                undo.get(i).run();
+            }
+            newObjIds.clear();
+            return false;
+        }
+        for (Long parentId : bulk.parentIds) {
+            caseDb.setHasChildren(parentId);
+        }
+        return true;
+    }
+
+    /**
+     * Collects the rows of a batch of files. Object IDs are assigned here
+     * instead of being read back after each insert, which is safe while the
+     * transaction holds the case database write lock.
+     */
+    private final class BulkFileInsert {
+
+        private final PreparedStatement objectInsert;
+        private final PreparedStatement fileInsert;
+        private final TimelineManager.NewFileEventBatch events;
+        private final Set<Long> parentIds = new HashSet<>();
+        private long nextObjId;
+
+        BulkFileInsert(SleuthkitCase.CaseDbConnection connection) throws SQLException {
+            objectInsert = connection.getPreparedStatement("INSERT INTO tsk_objects (obj_id, par_obj_id, type) VALUES (?, ?, ?)", Statement.NO_GENERATED_KEYS); //NON-NLS
+            fileInsert = connection.getPreparedStatement(FILE_INSERT_SQL, Statement.NO_GENERATED_KEYS);
+            objectInsert.clearBatch();
+            fileInsert.clearBatch();
+            // The default page cache (2 MB) is far too small for the indexes
+            // that every inserted file updates.
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("PRAGMA cache_size = -" + SQLITE_PAGE_CACHE_KB); //NON-NLS
+            }
+            events = new TimelineManager.NewFileEventBatch(connection);
+            try (Statement statement = connection.createStatement();
+                    ResultSet resultSet = statement.executeQuery("SELECT COALESCE(MAX(obj_id), 0) FROM tsk_objects")) { //NON-NLS
+                resultSet.next();
+                nextObjId = resultSet.getLong(1) + 1;
+            }
+        }
+
+        long add(long parentObjId, FileInfo file, Long ownerAccountObjId) throws SQLException {
+            long objId = nextObjId++;
+            objectInsert.setLong(1, objId);
+            if (parentObjId != 0) {
+                objectInsert.setLong(2, parentObjId);
+                parentIds.add(parentObjId);
+            } else {
+                objectInsert.setNull(2, java.sql.Types.BIGINT);
+            }
+            objectInsert.setInt(3, TskData.ObjectType.ABSTRACTFILE.getObjectType());
+            objectInsert.addBatch();
+
+            setFileInsertParameters(fileInsert, objId,
+                    file.fsObjId, file.dataSourceObjId,
+                    file.fsType,
+                    file.attrType, file.attrId, file.name,
+                    file.metaAddr, file.metaSeq,
+                    file.dirType, file.metaType, file.dirFlags, file.metaFlags,
+                    file.size,
+                    file.crtime, file.ctime, file.atime, file.mtime,
+                    file.meta_mode, file.gid, file.uid,
+                    null, TskData.FileKnown.UNKNOWN,
+                    file.escaped_path, file.extension, file.ownerUid, ownerAccountObjId,
+                    false);
+            fileInsert.addBatch();
+
+            if (hasTimelineEvents(file.fsType, file.name)) {
+                events.add(file.dataSourceObjId, objId, file.escaped_path, file.name,
+                        file.crtime, file.atime, file.ctime, file.mtime);
+            }
+            return objId;
+        }
+
+        void execute() throws SQLException {
+            objectInsert.executeBatch();
+            fileInsert.executeBatch();
+            events.execute();
+        }
+    }
+
+    private static boolean hasTimelineEvents(int fsType, String name) {
+        return TskData.TSK_DB_FILES_TYPE_ENUM.SLACK.getFileType() != fsType
+                && (!name.equals(".")) && (!name.equals(".."));
+    }
+
     /**
      * Look up the parent object ID for a file using the cache or the database.
      * 
@@ -541,6 +801,7 @@ class TskCaseDbBridge {
         long fsObjId, long dataSourceObjId,
         int fileType,
         String name, long size) {
+        waitForWriter();
         try {
             
             // The file system may be null for layout files
@@ -611,6 +872,7 @@ class TskCaseDbBridge {
      * @return 0 if successful, -1 if not
      */
     private long addBatchedLayoutRangesToDb() {
+        waitForWriter();
         try {
             beginTransaction();
     		LayoutRangeInfo range;
@@ -651,6 +913,7 @@ class TskCaseDbBridge {
      * @return The object ID of the new virtual directory or -1 if an error occurred
      */
     long addUnallocFsBlockFilesParent(long fsObjId, String name) {
+        waitForWriter();
         try {
             if (! fsIdToRootDir.containsKey(fsObjId)) {
                 logger.log(Level.SEVERE, "Error - root directory for file system ID {0} not found", fsObjId);
@@ -883,9 +1146,47 @@ class TskCaseDbBridge {
 			// INSERT INTO tsk_objects (par_obj_id, type) VALUES (?, ?)
 			long objectId = caseDb.addObject(parentObjId, TskData.ObjectType.ABSTRACTFILE.getObjectType(), connection);
 				
-			String fileInsert = "INSERT INTO tsk_files (fs_obj_id, obj_id, data_source_obj_id, type, attr_type, attr_id, name, meta_addr, meta_seq, dir_type, meta_type, dir_flags, meta_flags, size, crtime, ctime, atime, mtime, mode, gid, uid, md5, known, parent_path, extension, has_layout, owner_uid, os_account_obj_id, collected)"
-				+ " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"; // NON-NLS
-			PreparedStatement preparedStatement = connection.getPreparedStatement(fileInsert, Statement.NO_GENERATED_KEYS);			
+			PreparedStatement preparedStatement = connection.getPreparedStatement(FILE_INSERT_SQL, Statement.NO_GENERATED_KEYS);
+			setFileInsertParameters(preparedStatement, objectId, fsObjId, dataSourceObjId, fsType, attrType, attrId, name,
+					metaAddr, metaSeq, dirType, metaType, dirFlags, metaFlags, size, crtime, ctime, atime, mtime,
+					meta_mode, gid, uid, md5, known, escaped_path, extension, ownerUid, ownerAcctObjId, hasLayout);
+
+			connection.executeUpdate(preparedStatement);
+
+			// If this is not a slack file create the timeline events
+			if (!hasLayout && hasTimelineEvents(fsType, name)) {
+				TimelineManager timelineManager = caseDb.getTimelineManager();
+				DerivedFile derivedFile = new DerivedFile(caseDb, objectId, dataSourceObjId, fsObjId, name,
+						TskData.TSK_FS_NAME_TYPE_ENUM.valueOf((short) dirType),
+						TskData.TSK_FS_META_TYPE_ENUM.valueOf((short) metaType),
+						TskData.TSK_FS_NAME_FLAG_ENUM.valueOf(dirFlags),
+						(short) metaFlags,
+						size, ctime, crtime, atime, mtime, null, null, null, null, escaped_path, null, parentObjId, null, null, extension, ownerUid, ownerAcctObjId);
+
+				timelineManager.addEventsForNewFileQuiet(derivedFile, connection);
+			}
+
+			return objectId;
+		} catch (SQLException ex) {
+			throw new TskCoreException("Failed to add file system file", ex);
+		}
+	}	
+	
+	private static final String FILE_INSERT_SQL = "INSERT INTO tsk_files (fs_obj_id, obj_id, data_source_obj_id, type, attr_type, attr_id, name, meta_addr, meta_seq, dir_type, meta_type, dir_flags, meta_flags, size, crtime, ctime, atime, mtime, mode, gid, uid, md5, known, parent_path, extension, has_layout, owner_uid, os_account_obj_id, collected)"
+				+ " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"; //NON-NLS
+
+	private static void setFileInsertParameters(PreparedStatement preparedStatement, long objectId,
+			Long fsObjId, long dataSourceObjId,
+			int fsType,
+			Integer attrType, Integer attrId, String name,
+			Long metaAddr, Long metaSeq,
+			int dirType, int metaType, int dirFlags, int metaFlags,
+			long size,
+			Long crtime, Long ctime, Long atime, Long mtime,
+			Integer meta_mode, Integer gid, Integer uid,
+			String md5, TskData.FileKnown known,
+			String escaped_path, String extension, String ownerUid, Long ownerAcctObjId,
+			boolean hasLayout) throws SQLException {
 			preparedStatement.clearParameters();
 			
 			if (fsObjId != null) {
@@ -977,29 +1278,8 @@ class TskCaseDbBridge {
 			
 			preparedStatement.setLong(29, TskData.CollectedStatus.UNKNOWN.getType());
 			
-			connection.executeUpdate(preparedStatement);
+	}
 
-			// If this is not a slack file create the timeline events
-			if (!hasLayout
-					&& TskData.TSK_DB_FILES_TYPE_ENUM.SLACK.getFileType() != fsType
-					&& (!name.equals(".")) && (!name.equals(".."))) {
-				TimelineManager timelineManager = caseDb.getTimelineManager();
-				DerivedFile derivedFile = new DerivedFile(caseDb, objectId, dataSourceObjId, fsObjId, name,
-						TskData.TSK_FS_NAME_TYPE_ENUM.valueOf((short) dirType),
-						TskData.TSK_FS_META_TYPE_ENUM.valueOf((short) metaType),
-						TskData.TSK_FS_NAME_FLAG_ENUM.valueOf(dirFlags),
-						(short) metaFlags,
-						size, ctime, crtime, atime, mtime, null, null, null, null, escaped_path, null, parentObjId, null, null, extension, ownerUid, ownerAcctObjId);
-
-				timelineManager.addEventsForNewFileQuiet(derivedFile, connection);
-			}
-
-			return objectId;
-		} catch (SQLException ex) {
-			throw new TskCoreException("Failed to add file system file", ex);
-		}
-	}	
-	
 	/**
 	 * Add an image to the database.
 	 *

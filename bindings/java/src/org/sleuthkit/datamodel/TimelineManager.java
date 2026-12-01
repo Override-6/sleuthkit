@@ -646,6 +646,76 @@ public final class TimelineManager {
 	}
 
 	/**
+	 * Inserts the file system timeline events of many new files with JDBC
+	 * batches, assigning the description IDs itself. Only for SQLite case
+	 * databases, and only within a transaction that holds the case database write
+	 * lock. Writes the same rows as addEventsForNewFileQuiet() does file by file.
+	 */
+	static final class NewFileEventBatch {
+
+		private final PreparedStatement descriptionInsert;
+		private final PreparedStatement eventInsert;
+		private long nextDescriptionId;
+
+		NewFileEventBatch(CaseDbConnection connection) throws SQLException {
+			descriptionInsert = connection.getPreparedStatement(
+					"INSERT INTO tsk_event_descriptions (event_description_id, data_source_obj_id, content_obj_id, artifact_id, "
+					+ "full_description, med_description, short_description, hash_hit, tagged) "
+					+ "VALUES (?, ?, ?, NULL, ?, NULL, NULL, 0, 0)", Statement.NO_GENERATED_KEYS); //NON-NLS
+			eventInsert = connection.getPreparedStatement(
+					"INSERT OR IGNORE INTO tsk_events (event_type_id, event_description_id, time) VALUES (?, ?, ?)", //NON-NLS
+					Statement.NO_GENERATED_KEYS);
+			descriptionInsert.clearBatch();
+			eventInsert.clearBatch();
+			try (Statement statement = connection.createStatement();
+					ResultSet resultSet = statement.executeQuery("SELECT COALESCE(MAX(event_description_id), 0) FROM tsk_event_descriptions")) { //NON-NLS
+				resultSet.next();
+				nextDescriptionId = resultSet.getLong(1) + 1;
+			}
+		}
+
+		/**
+		 * Queues the events of a new file.
+		 */
+		void add(long dataSourceObjId, long fileObjId, String parentPath, String name,
+				long crtime, long atime, long ctime, long mtime) throws SQLException {
+			if (Math.max(Math.max(crtime, atime), Math.max(ctime, mtime)) <= 0) {
+				return;
+			}
+			long descriptionId = nextDescriptionId++;
+			descriptionInsert.setLong(1, descriptionId);
+			descriptionInsert.setLong(2, dataSourceObjId);
+			descriptionInsert.setLong(3, fileObjId);
+			descriptionInsert.setString(4, parentPath + name);
+			descriptionInsert.addBatch();
+			addEvent(TimelineEventType.FILE_CREATED, descriptionId, crtime, fileObjId);
+			addEvent(TimelineEventType.FILE_ACCESSED, descriptionId, atime, fileObjId);
+			addEvent(TimelineEventType.FILE_CHANGED, descriptionId, ctime, fileObjId);
+			addEvent(TimelineEventType.FILE_MODIFIED, descriptionId, mtime, fileObjId);
+		}
+
+		private void addEvent(TimelineEventType type, long descriptionId, long time, long fileObjId) throws SQLException {
+			if (time > 0 && time < MAX_TIMESTAMP_TO_ADD) {
+				eventInsert.setLong(1, type.getTypeID());
+				eventInsert.setLong(2, descriptionId);
+				eventInsert.setLong(3, time);
+				eventInsert.addBatch();
+			} else if (time >= MAX_TIMESTAMP_TO_ADD) {
+				logger.log(Level.WARNING, String.format("Date/Time discarded from Timeline for %s for file with Id %d", type.getDisplayName(), fileObjId)); //NON-NLS
+			}
+		}
+
+		/**
+		 * Writes the queued rows. The objects and files they refer to must
+		 * have been inserted.
+		 */
+		void execute() throws SQLException {
+			descriptionInsert.executeBatch();
+			eventInsert.executeBatch();
+		}
+	}
+
+	/**
 	 * Add any events that can be created from the given Artifact. If the
 	 * artifact is a TSK_EVENT then the TSK_DATETIME, TSK_EVENT_TYPE and
 	 * TSK_DESCRIPTION are used to make the event, otherwise each event type is

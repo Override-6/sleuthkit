@@ -280,6 +280,7 @@ tsk_img_open(int num_img,
 
     /* we have a good img_info, set up the cache lock */
     tsk_init_lock(&(img_info->cache_lock));
+    img_info->block_cache = NULL;
     return img_info;
 }
 
@@ -382,6 +383,7 @@ tsk_img_open_utf8(int num_img,
 
         if (retval) {
             tsk_init_lock(&(retval->cache_lock));
+            retval->block_cache = NULL;
         }
         return retval;
     }
@@ -475,6 +477,7 @@ tsk_img_open_external(
     img_info->imgstat = imgstat;
 
     tsk_init_lock(&(img_info->cache_lock));
+    img_info->block_cache = NULL;
     return img_info;
 }
 
@@ -574,6 +577,7 @@ tsk_img_close(TSK_IMG_INFO * a_img_info)
     if (a_img_info == NULL) {
         return;
     }
+    tsk_img_free_block_cache(a_img_info);
     tsk_deinit_lock(&(a_img_info->cache_lock));
     a_img_info->close(a_img_info);
 }

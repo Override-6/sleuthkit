@@ -684,10 +684,13 @@ public final class CaseDbAccessManager {
 			throw new TskCoreException("CaseDbPreparedStatement has incorrect type for update operation");
 		}
 		
+		tskDB.acquireSingleUserCaseWriteLock();
 		try {
 			preparedStatement.getStatement().executeUpdate();
 		} catch (SQLException ex) {
 			throw new TskCoreException("Error updating row in table " + "" + " with sql = "+ "", ex);
+		} finally {
+			tskDB.releaseSingleUserCaseWriteLock();
 		}
 	}	
 	
@@ -1028,11 +1031,14 @@ public final class CaseDbAccessManager {
 		if (!preparedStatement.getType().equals(StatementType.INSERT)) {
 			throw new TskCoreException("CaseDbPreparedStatement has incorrect type for insert operation");
 		}
-
+		
+		tskDB.acquireSingleUserCaseWriteLock();
 		try {
 			preparedStatement.getStatement().executeUpdate();
 		} catch (SQLException ex) {
 			throw new TskCoreException("Error inserting row in table " + "" + " with sql = "+ "", ex);
+		} finally {
+			tskDB.releaseSingleUserCaseWriteLock();
 		}
 	}
 
