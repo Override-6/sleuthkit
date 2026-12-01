@@ -1,3 +1,19 @@
+> **This is a fork** with one performance change on top of `sleuthkit-4.15.0`
+> (branch `perf/parallel-image-reads`): several threads can read and decompress
+> the same E01 image at once. It is used by the
+> [Autopsy performance fork](https://github.com/Override-6/autopsy/tree/perf/overhaul),
+> whose `build.ps1` builds it automatically.
+>
+> - `tsk_img_read()` no longer holds the image cache lock during the read for
+>   image types that do their own locking.
+> - EWF images keep a pool of up to 16 libewf handles, each with its own lock.
+>   Set the `TSK_EWF_MAX_HANDLES` environment variable to `1` for the original
+>   single handle behavior.
+>
+> In a random read test on one 26 GB E01 image, throughput went from about
+> 180 MB/s (any number of threads) to about 700 MB/s with 12 threads, with
+> identical data. Built and tested on Windows x64 only.
+
 [![Build Status](https://travis-ci.org/sleuthkit/sleuthkit.svg?branch=develop)](https://travis-ci.org/sleuthkit/sleuthkit)
 
 [![Build status](https://ci.appveyor.com/api/projects/status/8f7ljj8s2lh5sqfv?svg=true)](https://ci.appveyor.com/project/bcarrier/sleuthkit)
