@@ -39,7 +39,7 @@ extern "C" {
      * handle is not thread safe, so each one has its own lock. Can be
      * lowered with the TSK_EWF_MAX_HANDLES environment variable (1 restores
      * the historical single handle behavior). */
-#define TSK_EWF_MAX_READ_HANDLES 16
+#define TSK_EWF_MAX_READ_HANDLES 64
 
     typedef struct {
         TSK_IMG_INFO img_info;

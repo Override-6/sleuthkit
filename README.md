@@ -1,18 +1,23 @@
-> **This is a fork** with one performance change on top of `sleuthkit-4.15.0`
-> (branch `perf/parallel-image-reads`): several threads can read and decompress
-> the same E01 image at once. It is used by the
+> **This is a performance fork** of `sleuthkit-4.15.0` (branch
+> `perf/parallel-image-reads`). It is used by the
 > [Autopsy performance fork](https://github.com/Override-6/autopsy/tree/perf/overhaul),
 > whose `build.ps1` builds it automatically.
 >
-> - `tsk_img_read()` no longer holds the image cache lock during the read for
->   image types that do their own locking.
-> - EWF images keep a pool of up to 16 libewf handles, each with its own lock.
->   Set the `TSK_EWF_MAX_HANDLES` environment variable to `1` for the original
->   single handle behavior.
+> - Several threads can read and decompress the same E01 image at once.
+> - E01 reads go through a block cache (256 MB per open image by default;
+>   `TSK_IMG_CACHE_MB` changes it, `0` disables it).
+> - Adding an image to an SQLite case database uses bulk inserts, a writer
+>   thread and larger transactions.
+> - SQLite case databases on local disks use write-ahead logging, so readers do
+>   not wait for writers (`-Dtsk.sqlite.concurrentReads=false` turns it off).
+> - Finding a file by name uses a new index on the lower case name, which is
+>   also added to existing SQLite cases when they are opened.
 >
-> In a random read test on one 26 GB E01 image, throughput went from about
-> 180 MB/s (any number of threads) to about 700 MB/s with 12 threads, with
-> identical data. Built and tested on Windows x64 only.
+> On one 27 GB E01 test image, adding it to a case went from 162 s to 42 s with
+> the same database content apart from object ID numbering. Measurements,
+> design choices, costs and limits are in
+> [docs/performance-fork.md](docs/performance-fork.md). Built and tested on
+> Windows x64 only; the Sleuth Kit test suites have not been run.
 
 [![Build Status](https://travis-ci.org/sleuthkit/sleuthkit.svg?branch=develop)](https://travis-ci.org/sleuthkit/sleuthkit)
 

@@ -586,7 +586,11 @@ public class SleuthkitJNI {
 						runAddImgNat(tskAutoDbPointer, deviceId, imageHandle, image.getId(), timeZone, imageWriterPath);
 					}
 				} finally {
-					finishAddImageProcess();
+					try {
+						finishAddImageProcess();
+					} finally {
+						dbHelper.close();
+					}
 					releaseTSKReadLock();
 				}
 			}			

@@ -111,21 +111,24 @@ public class FileManager {
 		try (SleuthkitCase.CaseDbConnection connection = skCase.getConnection()) {
 			PreparedStatement statement;
 			if (ext.isEmpty()) {
-				query = "SELECT tsk_files.* FROM tsk_files JOIN tsk_objects ON tsk_objects.obj_id = tsk_files.obj_id WHERE parent_path = ? AND name = ? AND data_source_obj_id = ?";
+				// LOWER(name) = LOWER(?) only adds the use of the index on it
+				query = "SELECT tsk_files.* FROM tsk_files JOIN tsk_objects ON tsk_objects.obj_id = tsk_files.obj_id WHERE LOWER(name) = LOWER(?) AND parent_path = ? AND name = ? AND " + skCase.dataSourceFilterColumn() + " = ?";
 				statement = connection.getPreparedStatement(query, Statement.RETURN_GENERATED_KEYS);
 				statement.clearParameters();
-				statement.setString(1, normalizedPath);
-				statement.setString(2, name);
-				statement.setLong(3, dataSource.getId());
-			} else {
-				// This is done as an optimization since the extension column in tsk_files is indexed
-				query = "SELECT tsk_files.* FROM tsk_files JOIN tsk_objects ON tsk_objects.obj_id = tsk_files.obj_id WHERE extension = ? AND parent_path = ? AND name = ? AND data_source_obj_id = ?";
-				statement = connection.getPreparedStatement(query, Statement.RETURN_GENERATED_KEYS);
-				statement.clearParameters();
-				statement.setString(1, ext);
+				statement.setString(1, name);
 				statement.setString(2, normalizedPath);
 				statement.setString(3, name);
 				statement.setLong(4, dataSource.getId());
+			} else {
+				// This is done as an optimization since the extension column in tsk_files is indexed
+				query = "SELECT tsk_files.* FROM tsk_files JOIN tsk_objects ON tsk_objects.obj_id = tsk_files.obj_id WHERE extension = ? AND LOWER(name) = LOWER(?) AND parent_path = ? AND name = ? AND " + skCase.dataSourceFilterColumn() + " = ?";
+				statement = connection.getPreparedStatement(query, Statement.RETURN_GENERATED_KEYS);
+				statement.clearParameters();
+				statement.setString(1, ext);
+				statement.setString(2, name);
+				statement.setString(3, normalizedPath);
+				statement.setString(4, name);
+				statement.setLong(5, dataSource.getId());
 			}
 			try (ResultSet rs = connection.executeQuery(statement)) {
 				return skCase.resultSetToAbstractFiles(rs, connection);

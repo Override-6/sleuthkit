@@ -45,6 +45,217 @@ static ssize_t tsk_img_read_no_cache(TSK_IMG_INFO * a_img_info, TSK_OFF_T a_off,
     return nbytes;
 }
 
+/*
+ * Block cache for image types whose read function is thread safe (those that
+ * set read_is_thread_safe).
+ *
+ * Walking a large file system asks for many small, scattered pieces (such as
+ * 1 KB MFT entries) of a much larger area than the TSK_IMG_INFO cache holds,
+ * which makes a compressed image format decompress the same data over and
+ * over. This cache is much larger, uses aligned blocks of the size that the
+ * EWF format compresses, finds a block without scanning the whole cache, and
+ * has several locks so that threads do not wait for each other.
+ *
+ * Its size defaults to 256 MB per open image and can be set in MB with the
+ * TSK_IMG_CACHE_MB environment variable (0 disables it). The blocks share one
+ * allocation, which is not cleared, so that the operating system only has to
+ * provide the memory that is used. (Allocating each block separately made
+ * concurrent reads much slower on Windows.)
+ */
+#define BLOCK_CACHE_BLOCK_LEN 32768
+#define BLOCK_CACHE_WAYS 8
+#define BLOCK_CACHE_LOCKS 64
+#define BLOCK_CACHE_DEFAULT_MB 256
+#define BLOCK_CACHE_MAX_MB 16384
+
+typedef struct {
+    TSK_OFF_T off;              // image offset of the block
+    size_t len;                 // bytes in the block, 0 if the slot is unused
+    uint64_t used;              // when the slot was last used
+    char *data;
+} BLOCK_CACHE_SLOT;
+
+typedef struct {
+    size_t num_sets;
+    BLOCK_CACHE_SLOT *slots;    // num_sets * BLOCK_CACHE_WAYS slots
+    char *data;                 // the blocks of all of the slots
+    tsk_lock_t locks[BLOCK_CACHE_LOCKS];        // each protects some of the sets
+    uint64_t clocks[BLOCK_CACHE_LOCKS];
+} BLOCK_CACHE;
+
+/* Returns the block cache of an image, creating it on first use. Returns NULL
+ * if it is disabled or cannot be allocated. */
+static BLOCK_CACHE *
+block_cache_get(TSK_IMG_INFO * a_img_info)
+{
+    BLOCK_CACHE *cache;
+
+    tsk_take_lock(&(a_img_info->cache_lock));
+    cache = (BLOCK_CACHE *) a_img_info->block_cache;
+    if (cache == NULL) {
+        long size_mb = BLOCK_CACHE_DEFAULT_MB;
+        const char *setting = getenv("TSK_IMG_CACHE_MB");
+        if (setting != NULL) {
+            size_mb = strtol(setting, NULL, 10);
+        }
+        if (size_mb > BLOCK_CACHE_MAX_MB) {
+            size_mb = BLOCK_CACHE_MAX_MB;
+        }
+        if (size_mb > 0
+            && (cache = (BLOCK_CACHE *) tsk_malloc(sizeof(BLOCK_CACHE))) != NULL) {
+            int i;
+            cache->num_sets = (size_t) size_mb * (1024 * 1024 / BLOCK_CACHE_BLOCK_LEN) / BLOCK_CACHE_WAYS;
+            cache->slots = (BLOCK_CACHE_SLOT *) tsk_malloc(cache->num_sets *
+                BLOCK_CACHE_WAYS * sizeof(BLOCK_CACHE_SLOT));
+            // Not tsk_malloc, which would clear, and so use, all of it.
+            cache->data = (char *) malloc(cache->num_sets *
+                BLOCK_CACHE_WAYS * (size_t) BLOCK_CACHE_BLOCK_LEN);
+            if (cache->slots == NULL || cache->data == NULL) {
+                free(cache->slots);
+                free(cache->data);
+                free(cache);
+                cache = NULL;
+            }
+            else {
+                size_t slot_index;
+                for (slot_index = 0; slot_index < cache->num_sets * BLOCK_CACHE_WAYS; slot_index++) {
+                    cache->slots[slot_index].data = &cache->data[slot_index * BLOCK_CACHE_BLOCK_LEN];
+                }
+                for (i = 0; i < BLOCK_CACHE_LOCKS; i++) {
+                    tsk_init_lock(&(cache->locks[i]));
+                }
+                a_img_info->block_cache = cache;
+            }
+        }
+    }
+    tsk_release_lock(&(a_img_info->cache_lock));
+    return cache;
+}
+
+void
+tsk_img_free_block_cache(TSK_IMG_INFO * a_img_info)
+{
+    BLOCK_CACHE *cache = (BLOCK_CACHE *) a_img_info->block_cache;
+    size_t i;
+
+    if (cache == NULL) {
+        return;
+    }
+    for (i = 0; i < BLOCK_CACHE_LOCKS; i++) {
+        tsk_deinit_lock(&(cache->locks[i]));
+    }
+    free(cache->slots);
+    free(cache->data);
+    free(cache);
+    a_img_info->block_cache = NULL;
+}
+
+/* Copies up to a_len bytes starting a_rel_off bytes into the block at
+ * a_block_off, reading the block from the image if it is not cached. The image
+ * is read without holding a lock. Returns the number of bytes copied, which is
+ * less than a_len only at the end of the data, or -1 if the read failed. */
+static ssize_t
+block_cache_copy(TSK_IMG_INFO * a_img_info, BLOCK_CACHE * cache,
+    TSK_OFF_T a_block_off, size_t a_rel_off, char *a_buf, size_t a_len)
+{
+    size_t set = (size_t) ((uint64_t) a_block_off / BLOCK_CACHE_BLOCK_LEN % cache->num_sets);
+    int stripe = (int) (set % BLOCK_CACHE_LOCKS);
+    BLOCK_CACHE_SLOT *slots = &cache->slots[set * BLOCK_CACHE_WAYS];
+    BLOCK_CACHE_SLOT *slot = NULL;
+    char *block = NULL;
+    size_t read_size = BLOCK_CACHE_BLOCK_LEN;
+    size_t copy_len = 0;
+    ssize_t block_len;
+    int i;
+
+    tsk_take_lock(&(cache->locks[stripe]));
+    for (i = 0; i < BLOCK_CACHE_WAYS; i++) {
+        if (slots[i].len > 0 && slots[i].off == a_block_off) {
+            slot = &slots[i];
+            break;
+        }
+    }
+
+    if (slot == NULL) {
+        tsk_release_lock(&(cache->locks[stripe]));
+
+        if ((block = (char *) malloc(BLOCK_CACHE_BLOCK_LEN)) == NULL) {
+            return -1;
+        }
+        if ((a_block_off + (TSK_OFF_T) read_size) > a_img_info->size) {
+            read_size = (size_t) (a_img_info->size - a_block_off);
+        }
+        block_len = a_img_info->read(a_img_info, a_block_off, block, read_size);
+        if (block_len <= 0) {
+            free(block);
+            return -1;
+        }
+
+        // Replace the block itself if another thread cached it meanwhile,
+        // else an unused slot, else the least recently used one.
+        tsk_take_lock(&(cache->locks[stripe]));
+        slot = &slots[0];
+        for (i = 0; i < BLOCK_CACHE_WAYS; i++) {
+            if (slots[i].len > 0 && slots[i].off == a_block_off) {
+                slot = &slots[i];
+                break;
+            }
+            if (slot->len > 0
+                && (slots[i].len == 0 || slots[i].used < slot->used)) {
+                slot = &slots[i];
+            }
+        }
+        memcpy(slot->data, block, (size_t) block_len);
+        slot->off = a_block_off;
+        slot->len = (size_t) block_len;
+    }
+
+    slot->used = ++cache->clocks[stripe];
+    if (a_rel_off < slot->len) {
+        copy_len = slot->len - a_rel_off;
+        if (copy_len > a_len) {
+            copy_len = a_len;
+        }
+        memcpy(a_buf, &slot->data[a_rel_off], copy_len);
+    }
+    tsk_release_lock(&(cache->locks[stripe]));
+    free(block);
+    return (ssize_t) copy_len;
+}
+
+/* Serves a read, which must start inside the image, from the block cache. */
+static ssize_t
+block_cache_read(TSK_IMG_INFO * a_img_info, BLOCK_CACHE * cache,
+    TSK_OFF_T a_off, char *a_buf, size_t a_len)
+{
+    size_t done = 0;
+
+    if ((TSK_OFF_T) a_len > a_img_info->size - a_off) {
+        a_len = (size_t) (a_img_info->size - a_off);
+    }
+    while (done < a_len) {
+        TSK_OFF_T off = a_off + (TSK_OFF_T) done;
+        size_t rel_off = (size_t) (off % BLOCK_CACHE_BLOCK_LEN);
+        size_t wanted = BLOCK_CACHE_BLOCK_LEN - rel_off;
+        ssize_t copied;
+
+        if (wanted > a_len - done) {
+            wanted = a_len - done;
+        }
+        copied = block_cache_copy(a_img_info, cache,
+            off - (TSK_OFF_T) rel_off, rel_off, &a_buf[done], wanted);
+        if (copied < 0) {
+            // Something went wrong so let's try skipping the cache
+            return tsk_img_read_no_cache(a_img_info, a_off, a_buf, a_len);
+        }
+        done += (size_t) copied;
+        if ((size_t) copied < wanted) {
+            break;
+        }
+    }
+    return (ssize_t) done;
+}
+
 /**
  * \ingroup imglib
  * Reads data from an open disk image
@@ -116,6 +327,13 @@ tsk_img_read(TSK_IMG_INFO * a_img_info, TSK_OFF_T a_off,
         return read_count;
     }
 
+    if (a_img_info->read_is_thread_safe && a_off < a_img_info->size) {
+        BLOCK_CACHE *block_cache = block_cache_get(a_img_info);
+        if (block_cache != NULL) {
+            return block_cache_read(a_img_info, block_cache, a_off, a_buf, a_len);
+        }
+    }
+
     tsk_take_lock(&(a_img_info->cache_lock));
 
     // TODO: why not just return 0 here (and be POSIX compliant)?
@@ -184,70 +402,6 @@ tsk_img_read(TSK_IMG_INFO * a_img_info, TSK_OFF_T a_off,
         else {
             cache_next = cache_index;
         }
-    }
-
-    // If we didn't find it and the image type supports concurrent reads, read
-    // the cache block WITHOUT holding cache_lock (so that other threads can
-    // read and decompress other parts of the image at the same time), then
-    // put it in the cache.
-    if ((read_count == 0) && a_img_info->read_is_thread_safe) {
-        TSK_OFF_T block_off = (a_off / 512) * 512;
-        size_t read_size = TSK_IMG_INFO_CACHE_LEN;
-        char *block;
-        ssize_t block_len;
-
-        if ((block_off + (TSK_OFF_T) read_size) > a_img_info->size) {
-            read_size = (size_t) (a_img_info->size - block_off);
-        }
-        tsk_release_lock(&(a_img_info->cache_lock));
-
-        if ((block = (char *) tsk_malloc(TSK_IMG_INFO_CACHE_LEN)) == NULL) {
-            return -1;
-        }
-        block_len = a_img_info->read(a_img_info, block_off, block, read_size);
-
-        if (block_len > 0) {
-            // Determine the offset relative to the start of the block and
-            // copy what is available (same rules as the locked path below).
-            TSK_OFF_T rel_off = a_off - block_off;
-            size_t copy_len = len2;
-            if (rel_off > (TSK_OFF_T) block_len) {
-                copy_len = 0;
-            }
-            else if ((rel_off + (TSK_OFF_T) copy_len) > (TSK_OFF_T) block_len) {
-                copy_len = (size_t) (block_len - rel_off);
-            }
-            if (copy_len > 0) {
-                memcpy(a_buf, &block[rel_off], copy_len);
-            }
-            read_count = (ssize_t) copy_len;
-
-            // Store the block in the least recently used (or an unused)
-            // cache entry. Another thread may have cached the same block in
-            // the meantime; a duplicate entry is harmless.
-            tsk_take_lock(&(a_img_info->cache_lock));
-            cache_next = 0;
-            for (cache_index = 0; cache_index < TSK_IMG_INFO_CACHE_NUM; cache_index++) {
-                if (a_img_info->cache_len[cache_index] == 0) {
-                    cache_next = cache_index;
-                    break;
-                }
-                if (a_img_info->cache_age[cache_index] < a_img_info->cache_age[cache_next]) {
-                    cache_next = cache_index;
-                }
-            }
-            memcpy(a_img_info->cache[cache_next], block, (size_t) block_len);
-            a_img_info->cache_off[cache_next] = block_off;
-            a_img_info->cache_len[cache_next] = (size_t) block_len;
-            a_img_info->cache_age[cache_next] = CACHE_AGE;
-            tsk_release_lock(&(a_img_info->cache_lock));
-        }
-        else {
-            // Something went wrong so let's try skipping the cache
-            read_count = tsk_img_read_no_cache(a_img_info, a_off, a_buf, a_len);
-        }
-        free(block);
-        return read_count;
     }
 
     // if we didn't find it, then load it into the cache_next entry

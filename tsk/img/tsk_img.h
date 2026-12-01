@@ -122,6 +122,7 @@ extern "C" {
          * historical behavior of holding cache_lock during reads.
          */
         int read_is_thread_safe;
+        void *block_cache;          ///< Cache used when read_is_thread_safe (see img_io.c)
     };
 
     // open and close functions

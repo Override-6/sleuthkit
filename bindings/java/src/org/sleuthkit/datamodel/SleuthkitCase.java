@@ -49,6 +49,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.text.SimpleDateFormat;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Executors;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -241,6 +243,20 @@ public class SleuthkitCase {
 	// understood. Note that the lock is contructed to use a fairness policy.
 	private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock(true);
 
+	/*
+	 * SQLite case databases on local disks use write-ahead logging, in which
+	 * SQLite lets readers proceed while a transaction is being written. Readers
+	 * then only share this lock, which close() takes to wait for them, and are
+	 * not held up by writers. Writers still take turns using rwLock.
+	 * Otherwise readers use rwLock and so exclude writers.
+	 */
+	private final boolean concurrentReads;
+	private final ReentrantReadWriteLock concurrentReadersLock = new ReentrantReadWriteLock();
+	private boolean restoreRollbackJournal;
+	private ScheduledExecutorService logSizeMonitor;
+	private static final int BLOCKING_LOG_LIMIT_FACTOR = 4;
+	private boolean closing;	// guarded by rwLock
+
 	private CommunicationsManager communicationsMgr;
 	private TimelineManager timelineMgr;
 	private Blackboard blackboard;
@@ -271,7 +287,7 @@ public class SleuthkitCase {
 	}
 
 	// Cache of frequently used content objects (e.g. data source, file system).
-	private final Map<Long, Content> frequentlyUsedContentMap = new HashMap<>();
+	private final Map<Long, Content> frequentlyUsedContentMap = new java.util.concurrent.ConcurrentHashMap<>();
 
 	private Examiner cachedCurrentExaminer = null;
 
@@ -404,12 +420,18 @@ public class SleuthkitCase {
 				? null
 				: LockResources.tryAcquireFileLock(this.caseDirPath, this.databaseName, lockingApplicationName);
 
-		this.connections = new SQLiteConnections(dbPath, useWAL);
+		this.concurrentReads = SqliteConcurrentReads.isSupported(dbFile);
+		this.restoreRollbackJournal = concurrentReads && !useWAL;
+		this.connections = new SQLiteConnections(dbPath, useWAL || concurrentReads);
 		this.caseHandle = caseHandle;
 		this.caseHandleIdentifier = caseHandle.getCaseDbIdentifier();
 		this.contentProvider = contentProvider;
 		init();
 		logSQLiteJDBCDriverInfo();
+		createFileNameIndex();
+		if (concurrentReads) {
+			startLogSizeMonitor();
+		}
 	}
 
 	/**
@@ -428,6 +450,7 @@ public class SleuthkitCase {
 		this.databaseName = dbName;
 		this.dbType = info.getDbType();
 		this.caseDirPath = caseDirPath;
+		this.concurrentReads = false;
 		this.connections = new PostgreSQLConnections(info, dbName);
 		this.caseHandle = caseHandle;
 		this.caseHandleIdentifier = caseHandle.getCaseDbIdentifier();
@@ -538,7 +561,7 @@ public class SleuthkitCase {
 	 *
 	 * @param objId
 	 */
-	private void setHasChildren(Long objId) {
+	void setHasChildren(Long objId) {
 		setHasChildren(objId, false);
 	}
 
@@ -1211,6 +1234,14 @@ public class SleuthkitCase {
 		}
 
 		acquireSingleUserCaseWriteLock();
+		if (concurrentReads) {
+			try (CaseDbConnection connection = connections.getConnection()) {
+				SqliteConcurrentReads.checkpoint(connection.getConnection());
+			} catch (SQLException | TskCoreException ex) {
+				releaseSingleUserCaseWriteLock();
+				throw new IOException("Failed to write the database log to the database file before copying it", ex);
+			}
+		}
 		try(InputStream inFile = new FileInputStream(dbPath);
 			InputStream in = new BufferedInputStream(inFile);
 			OutputStream outFile = new FileOutputStream(newDBPath);
@@ -3184,7 +3215,7 @@ public class SleuthkitCase {
 	 */
 	public void acquireSingleUserCaseReadLock() {
 		if (dbType == DbType.SQLITE) {
-			rwLock.readLock().lock();
+			getSingleUserCaseReadersLock().readLock().lock();
 		}
 	}
 
@@ -3195,7 +3226,93 @@ public class SleuthkitCase {
 	 */
 	public void releaseSingleUserCaseReadLock() {
 		if (dbType == DbType.SQLITE) {
-			rwLock.readLock().unlock();
+			getSingleUserCaseReadersLock().readLock().unlock();
+		}
+	}
+
+	private ReentrantReadWriteLock getSingleUserCaseReadersLock() {
+		return concurrentReads ? concurrentReadersLock : rwLock;
+	}
+
+	/*
+	 * Case databases made before the index existed get it here, which takes a
+	 * few seconds on a large case. Searches work without it, only slower.
+	 */
+	private void createFileNameIndex() {
+		acquireSingleUserCaseWriteLock();
+		try (CaseDbConnection connection = connections.getConnection();
+				Statement statement = connection.createStatement()) {
+			statement.execute(CaseDatabaseFactory.SQLITE_FILE_NAME_INDEX);
+		} catch (SQLException | TskCoreException ex) {
+			logger.log(Level.WARNING, "Unable to create the file name index in the case database", ex); //NON-NLS
+		} finally {
+			releaseSingleUserCaseWriteLock();
+		}
+	}
+
+	/*
+	 * SQLite can only start the write-ahead log again once no reader uses it.
+	 * With readers that keep overlapping that never happens by itself and the
+	 * log grows for as long as they do, so its size is checked regularly.
+	 */
+	private void startLogSizeMonitor() {
+		final File log = new File(dbPath + "-wal"); //NON-NLS
+		final long limit = SqliteConcurrentReads.logSizeLimit();
+		logSizeMonitor = Executors.newSingleThreadScheduledExecutor(runnable -> {
+			Thread thread = new Thread(runnable, "tsk-case-db-log-monitor"); //NON-NLS
+			thread.setDaemon(true);
+			return thread;
+		});
+		logSizeMonitor.scheduleWithFixedDelay(() -> {
+			long size = log.length();
+			if (size > limit * BLOCKING_LOG_LIMIT_FACTOR) {
+				emptyLog();
+			} else if (size > limit) {
+				// First the bulk of it while writers go on, then what they
+				// added meanwhile with them held back, which lets the next
+				// write start the log again. Readers are never held back.
+				checkpointLog();
+				rwLock.writeLock().lock();
+				try {
+					if (!closing) {
+						checkpointLog();
+					}
+				} finally {
+					rwLock.writeLock().unlock();
+				}
+			}
+		}, 1, 1, TimeUnit.SECONDS);
+	}
+
+	private void checkpointLog() {
+		try (CaseDbConnection connection = connections.getConnection()) {
+			SqliteConcurrentReads.passiveCheckpoint(connection.getConnection());
+		} catch (SQLException | TskCoreException ex) {
+			logger.log(Level.WARNING, "Unable to write the case database log to the database", ex); //NON-NLS
+		}
+	}
+
+	/*
+	 * For when the log keeps growing: with writers held back, SQLite waits for
+	 * the reads that are still using the log and then empties it. Reads that
+	 * start meanwhile only use the database file, so readers are not held
+	 * back. (Holding them back too froze ingest whenever one read took long.)
+	 */
+	private void emptyLog() {
+		rwLock.writeLock().lock();
+		try {
+			if (closing) {
+				return;
+			}
+			try (CaseDbConnection connection = connections.getConnection()) {
+				if (!SqliteConcurrentReads.tryCheckpoint(connection.getConnection())) {
+					logger.log(Level.INFO, "The case database was busy, its log will be emptied later"); //NON-NLS
+				}
+			} catch (SQLException | TskCoreException ex) {
+				logger.log(Level.WARNING, "Unable to empty the case database log", ex); //NON-NLS
+			}
+		} finally {
+			rwLock.writeLock().unlock();
 		}
 	}
 
@@ -5796,6 +5913,28 @@ public class SleuthkitCase {
 	}
 
 	/**
+	 * Gets the children of a content object that are files (including
+	 * directories). Unlike Content.getChildren(), this does not also look for
+	 * child artifacts, which takes two more queries.
+	 *
+	 * @param parent The parent.
+	 *
+	 * @return The child files.
+	 *
+	 * @throws TskCoreException If there is an error querying the case
+	 *                          database.
+	 */
+	public List<AbstractFile> getChildFiles(Content parent) throws TskCoreException {
+		List<AbstractFile> files = new ArrayList<>();
+		for (Content child : getAbstractFileChildren(parent)) {
+			if (child instanceof AbstractFile) {
+				files.add((AbstractFile) child);
+			}
+		}
+		return files;
+	}
+
+	/**
 	 * Returns the list of AbstractFile Children of a given type for a given
 	 * AbstractFileParent
 	 *
@@ -6584,6 +6723,33 @@ public class SleuthkitCase {
 	 *
 	 * @return True if it contains a LIKE wild card.
 	 */
+	/*
+	 * The query of the findFiles() methods. A name without wildcards is
+	 * compared for equality, which can use the index on the lower case name;
+	 * LIKE cannot.
+	 *
+	 * In SQLite, "+data_source_obj_id" keeps the planner from choosing the
+	 * index on that column. It usually covers a large part of the case, so that
+	 * using it visits that many rows one by one, which is far slower than the
+	 * index on the name, or even than reading the whole table.
+	 */
+	private String fileSearchSql(boolean byExtension, boolean byParentPath, String fileName) {
+		return "SELECT * FROM tsk_files WHERE " //NON-NLS
+				+ (byExtension ? "extension = ? AND " : "")
+				+ (containsLikeWildcard(fileName) ? "LOWER(name) LIKE LOWER(?)" : "LOWER(name) = LOWER(?)")
+				+ " AND LOWER(name) NOT LIKE LOWER('%journal%')" //NON-NLS
+				+ (byParentPath ? " AND LOWER(parent_path) LIKE LOWER(?)" : "")
+				+ " AND " + dataSourceFilterColumn() + " = ?"; //NON-NLS
+	}
+
+	/*
+	 * How to write the data source column in a search that has a better index
+	 * to use.
+	 */
+	String dataSourceFilterColumn() {
+		return dbType == DbType.SQLITE ? "+data_source_obj_id" : "data_source_obj_id"; //NON-NLS
+	}
+
 	private static boolean containsLikeWildcard(String str) {
 		if (str == null) {
 			return false;
@@ -6618,12 +6784,12 @@ public class SleuthkitCase {
 
 			PreparedStatement statement;
 			if (ext.isEmpty()) {
-				statement = connection.getPreparedStatement(PREPARED_STATEMENT.SELECT_FILES_BY_DATA_SOURCE_AND_NAME);
+				statement = connection.getPreparedStatement(fileSearchSql(false, false, fileName), Statement.NO_GENERATED_KEYS);
 				statement.clearParameters();
 				statement.setString(1, fileName.toLowerCase());
 				statement.setLong(2, dataSource.getId());
 			} else {
-				statement = connection.getPreparedStatement(PREPARED_STATEMENT.SELECT_FILES_BY_EXTENSION_AND_DATA_SOURCE_AND_NAME);
+				statement = connection.getPreparedStatement(fileSearchSql(true, false, fileName), Statement.NO_GENERATED_KEYS);
 				statement.clearParameters();
 				statement.setString(1, ext);
 				statement.setString(2, fileName.toLowerCase());
@@ -6669,13 +6835,13 @@ public class SleuthkitCase {
 			connection = connections.getConnection();
 			PreparedStatement statement;
 			if (ext.isEmpty()) {
-				statement = connection.getPreparedStatement(PREPARED_STATEMENT.SELECT_FILES_BY_DATA_SOURCE_AND_PARENT_PATH_AND_NAME);
+				statement = connection.getPreparedStatement(fileSearchSql(false, true, fileName), Statement.NO_GENERATED_KEYS);
 				statement.clearParameters();
 				statement.setString(1, fileName.toLowerCase());
 				statement.setString(2, "%" + dirSubString.toLowerCase() + "%"); //NON-NLS
 				statement.setLong(3, dataSource.getId());
 			} else {
-				statement = connection.getPreparedStatement(PREPARED_STATEMENT.SELECT_FILES_BY_EXTENSION_AND_DATA_SOURCE_AND_PARENT_PATH_AND_NAME);
+				statement = connection.getPreparedStatement(fileSearchSql(true, true, fileName), Statement.NO_GENERATED_KEYS);
 				statement.clearParameters();
 				statement.setString(1, ext);
 				statement.setString(2, fileName.toLowerCase());
@@ -11217,6 +11383,14 @@ public class SleuthkitCase {
 	 */
 	public void close() {
 		acquireSingleUserCaseWriteLock();
+		closing = true;
+		if (logSizeMonitor != null) {
+			logSizeMonitor.shutdown();
+		}
+		if (concurrentReads) {
+			// Writers do not exclude readers in this mode.
+			concurrentReadersLock.writeLock().lock();
+		}
 
 		try {
 			connections.close();
@@ -11234,6 +11408,15 @@ public class SleuthkitCase {
 		} catch (TskCoreException ex) {
 			logger.log(Level.SEVERE, "Error freeing case handle.", ex); //NON-NLS
 		} finally {
+			if (restoreRollbackJournal) {
+				// Leaves the database as a single file in the format it has
+				// when closed without concurrent reads.
+				restoreRollbackJournal = false;
+				SqliteConcurrentReads.useRollbackJournal(dbPath);
+			}
+			if (concurrentReads) {
+				concurrentReadersLock.writeLock().unlock();
+			}
 			releaseSingleUserCaseWriteLock();
 		}
 
@@ -13079,18 +13262,28 @@ public class SleuthkitCase {
 			if (parent != null) {
 				parentObjId = parent.getId();
 			}
-			long objectId = addObject(parentObjId, TskData.ObjectType.REPORT.getObjectType(), connection);
+			connection.beginTransaction();
+			boolean committed = false;
+			try {
+				long objectId = addObject(parentObjId, TskData.ObjectType.REPORT.getObjectType(), connection);
 
-			// INSERT INTO reports (obj_id, path, crtime, src_module_name, display_name) VALUES (?, ?, ?, ?, ?)
-			PreparedStatement statement = connection.getPreparedStatement(PREPARED_STATEMENT.INSERT_REPORT);
-			statement.clearParameters();
-			statement.setLong(1, objectId);
-			statement.setString(2, relativePath);
-			statement.setLong(3, createTime);
-			statement.setString(4, sourceModuleName);
-			statement.setString(5, reportName);
-			connection.executeUpdate(statement);
-			return new Report(this, objectId, localPath, createTime, sourceModuleName, reportName, parent);
+				// INSERT INTO reports (obj_id, path, crtime, src_module_name, display_name) VALUES (?, ?, ?, ?, ?)
+				PreparedStatement statement = connection.getPreparedStatement(PREPARED_STATEMENT.INSERT_REPORT);
+				statement.clearParameters();
+				statement.setLong(1, objectId);
+				statement.setString(2, relativePath);
+				statement.setLong(3, createTime);
+				statement.setString(4, sourceModuleName);
+				statement.setString(5, reportName);
+				connection.executeUpdate(statement);
+				connection.commitTransaction();
+				committed = true;
+				return new Report(this, objectId, localPath, createTime, sourceModuleName, reportName, parent);
+			} finally {
+				if (!committed) {
+					connection.rollbackTransaction();
+				}
+			}
 		} catch (SQLException ex) {
 			throw new TskCoreException("Error adding report " + localPath + " to reports table", ex);
 		} finally {
@@ -13231,15 +13424,25 @@ public class SleuthkitCase {
 	public void deleteReport(Report report) throws TskCoreException {
 		acquireSingleUserCaseWriteLock();
 		try (CaseDbConnection connection = connections.getConnection();) {
-			// DELETE FROM reports WHERE reports.obj_id = ?
-			PreparedStatement statement = connection.getPreparedStatement(PREPARED_STATEMENT.DELETE_REPORT);
-			statement.setLong(1, report.getId());
-			connection.executeUpdate(statement);
-			// DELETE FROM tsk_objects WHERE tsk_objects.obj_id = ?
-			statement = connection.getPreparedStatement(PREPARED_STATEMENT.DELETE_REPORT_TSK_OBJECT);
-			statement.setLong(1, report.getId());
-			statement.setLong(2, TskData.ObjectType.REPORT.getObjectType());
-			connection.executeUpdate(statement);
+			connection.beginTransaction();
+			boolean committed = false;
+			try {
+				// DELETE FROM reports WHERE reports.obj_id = ?
+				PreparedStatement statement = connection.getPreparedStatement(PREPARED_STATEMENT.DELETE_REPORT);
+				statement.setLong(1, report.getId());
+				connection.executeUpdate(statement);
+				// DELETE FROM tsk_objects WHERE tsk_objects.obj_id = ?
+				statement = connection.getPreparedStatement(PREPARED_STATEMENT.DELETE_REPORT_TSK_OBJECT);
+				statement.setLong(1, report.getId());
+				statement.setLong(2, TskData.ObjectType.REPORT.getObjectType());
+				connection.executeUpdate(statement);
+				connection.commitTransaction();
+				committed = true;
+			} finally {
+				if (!committed) {
+					connection.rollbackTransaction();
+				}
+			}
 		} catch (SQLException ex) {
 			throw new TskCoreException("Error querying reports table", ex);
 		} finally {
@@ -13898,8 +14101,8 @@ public class SleuthkitCase {
 			 * NOTE: max pool size and max statements are related. If you
 			 * increase max pool size, then also increase statements.
 			 */
-			configurationOverrides.put("maxPoolSize", "20");
-			configurationOverrides.put("maxStatements", "200");
+			configurationOverrides.put("maxPoolSize", "100");
+			configurationOverrides.put("maxStatements", "1000");
 			configurationOverrides.put("maxStatementsPerConnection", "20");
 
 			SQLiteConfig config = new SQLiteConfig();
@@ -13908,6 +14111,8 @@ public class SleuthkitCase {
 			config.enforceForeignKeys(true); // Enforce foreign key constraints.
 			if (useWAL) {
 				config.setJournalMode(SQLiteConfig.JournalMode.WAL);
+				// Shortens the log file when it is started again.
+				config.setJournalSizeLimit((int) Math.min(Integer.MAX_VALUE, SqliteConcurrentReads.logSizeLimit()));
 			}
 			SQLiteDataSource unpooled = new SQLiteDataSource(config);
 			unpooled.setUrl("jdbc:sqlite:" + dbPath);

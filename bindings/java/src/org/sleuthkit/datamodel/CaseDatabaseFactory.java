@@ -35,6 +35,9 @@ import org.sleuthkit.datamodel.SQLHelper.SQLiteHelper;
  * Creates a SQLite or PostgreSQL case database.
  */
 class CaseDatabaseFactory {
+
+	// SQLite only: used to find files by name
+	static final String SQLITE_FILE_NAME_INDEX = "CREATE INDEX IF NOT EXISTS tsk_files_lower_name_index ON tsk_files(lower(name))"; //NON-NLS
 	
 	private static final Logger logger = Logger.getLogger(CaseDatabaseFactory.class.getName());
 	private final SQLHelper dbQueryHelper;
@@ -866,6 +869,7 @@ class CaseDatabaseFactory {
 				// CT-9000: SQLite supports composite indexes but has only limited support for partial indexes 
 				// (partial indexes in SQLite do not support IS NOT NULL as a condition):
 				stmt.execute("CREATE INDEX tsk_files_datasrc_md5_size_index ON tsk_files(data_source_obj_id, md5, size)");
+				stmt.execute(SQLITE_FILE_NAME_INDEX);
 			} catch (SQLException ex) {
 				throw new TskCoreException("Error performing SQLite post table initialization", ex);
 			}
