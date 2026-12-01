@@ -41,6 +41,95 @@ getError(libewf_error_t * ewf_error,
 }
 #endif
 
+#if defined( HAVE_LIBEWF_V2_API )
+/**
+ * Opens an additional libewf handle on the image files of an open EWF image.
+ * @returns the handle or NULL on error.
+ */
+static libewf_handle_t *
+ewf_open_additional_handle(IMG_EWF_INFO * ewf_info)
+{
+    libewf_handle_t *handle = NULL;
+    libewf_error_t *ewf_error = NULL;
+
+    if (libewf_handle_initialize(&handle, &ewf_error) != 1) {
+        libewf_error_free(&ewf_error);
+        return NULL;
+    }
+#if defined( TSK_WIN32 )
+    if (libewf_handle_open_wide(handle,
+            (wchar_t * const *) ewf_info->img_info.images,
+            ewf_info->img_info.num_img, LIBEWF_OPEN_READ, &ewf_error) != 1) {
+#else
+    if (libewf_handle_open(handle,
+            (char *const *) ewf_info->img_info.images,
+            ewf_info->img_info.num_img, LIBEWF_OPEN_READ, &ewf_error) != 1) {
+#endif
+        libewf_error_free(&ewf_error);
+        libewf_handle_free(&handle, NULL);
+        return NULL;
+    }
+    return handle;
+}
+
+/**
+ * Gets the index of a read handle of the pool to use for a read: an idle
+ * handle if there is one, otherwise a newly opened one (up to the maximum),
+ * otherwise the least used one (the caller then waits for its lock).
+ * Must be paired with ewf_release_read_handle().
+ */
+static int
+ewf_acquire_read_handle(IMG_EWF_INFO * ewf_info)
+{
+    int i;
+    int index = -1;
+
+    tsk_take_lock(&(ewf_info->pool_lock));
+    for (i = 0; i < ewf_info->num_read_handles; i++) {
+        if (ewf_info->read_handle_users[i] == 0) {
+            index = i;
+            break;
+        }
+    }
+    if ((index < 0) && (ewf_info->num_read_handles < ewf_info->max_read_handles)
+        && (ewf_info->read_handle_open_failed == 0)) {
+        libewf_handle_t *handle = ewf_open_additional_handle(ewf_info);
+        if (handle != NULL) {
+            index = ewf_info->num_read_handles;
+            ewf_info->read_handles[index] = handle;
+            tsk_init_lock(&(ewf_info->read_handle_locks[index]));
+            ewf_info->read_handle_users[index] = 0;
+            ewf_info->num_read_handles++;
+            if (tsk_verbose) {
+                tsk_fprintf(stderr, "ewf_acquire_read_handle: opened read handle %d\n", index);
+            }
+        }
+        else {
+            ewf_info->read_handle_open_failed = 1;
+        }
+    }
+    if (index < 0) {
+        index = 0;
+        for (i = 1; i < ewf_info->num_read_handles; i++) {
+            if (ewf_info->read_handle_users[i] < ewf_info->read_handle_users[index]) {
+                index = i;
+            }
+        }
+    }
+    ewf_info->read_handle_users[index]++;
+    tsk_release_lock(&(ewf_info->pool_lock));
+    return index;
+}
+
+static void
+ewf_release_read_handle(IMG_EWF_INFO * ewf_info, int index)
+{
+    tsk_take_lock(&(ewf_info->pool_lock));
+    ewf_info->read_handle_users[index]--;
+    tsk_release_lock(&(ewf_info->pool_lock));
+}
+#endif
+
 static ssize_t
 ewf_image_read(TSK_IMG_INFO * img_info, TSK_OFF_T offset, char *buf,
     size_t len)
@@ -65,10 +154,16 @@ ewf_image_read(TSK_IMG_INFO * img_info, TSK_OFF_T offset, char *buf,
         return -1;
     }
 
-    tsk_take_lock(&(ewf_info->read_lock));
 #if defined( HAVE_LIBEWF_V2_API )
-    cnt = libewf_handle_read_random(ewf_info->handle,
+    // Use one of the handles of the pool (each has its own lock), so that
+    // reads of different parts of the image by different threads, including
+    // the chunk decompression, run in parallel.
+    int handle_index = ewf_acquire_read_handle(ewf_info);
+    tsk_take_lock(&(ewf_info->read_handle_locks[handle_index]));
+    cnt = libewf_handle_read_random(ewf_info->read_handles[handle_index],
         buf, len, offset, &ewf_error);
+    tsk_release_lock(&(ewf_info->read_handle_locks[handle_index]));
+    ewf_release_read_handle(ewf_info, handle_index);
     if (cnt < 0) {
         char *errmsg = NULL;
         tsk_error_reset();
@@ -81,10 +176,11 @@ ewf_image_read(TSK_IMG_INFO * img_info, TSK_OFF_T offset, char *buf,
         libewf_error_free(&ewf_error);
         tsk_error_set_errstr("ewf_image_read - offset: %" PRIdOFF
             " - len: %" PRIuSIZE " - %s", offset, len, errmsg);
-        tsk_release_lock(&(ewf_info->read_lock));
         return -1;
     }
+    return cnt;
 #else
+    tsk_take_lock(&(ewf_info->read_lock));
     cnt = libewf_read_random(ewf_info->handle, buf, len, offset);
     if (cnt < 0) {
         tsk_error_reset();
@@ -94,10 +190,10 @@ ewf_image_read(TSK_IMG_INFO * img_info, TSK_OFF_T offset, char *buf,
         tsk_release_lock(&(ewf_info->read_lock));
         return -1;
     }
-#endif
     tsk_release_lock(&(ewf_info->read_lock));
 
     return cnt;
+#endif
 }
 
 static void
@@ -124,6 +220,17 @@ ewf_image_close(TSK_IMG_INFO * img_info)
     IMG_EWF_INFO *ewf_info = (IMG_EWF_INFO *) img_info;
 
 #if defined ( HAVE_LIBEWF_V2_API)
+    // Close the additional read handles of the pool (index 0 is handle).
+    for (int i = 1; i < ewf_info->num_read_handles; i++) {
+        libewf_handle_close(ewf_info->read_handles[i], NULL);
+        libewf_handle_free(&(ewf_info->read_handles[i]), NULL);
+    }
+    for (int i = 0; i < ewf_info->num_read_handles; i++) {
+        tsk_deinit_lock(&(ewf_info->read_handle_locks[i]));
+    }
+    if (ewf_info->num_read_handles > 0) {
+        tsk_deinit_lock(&(ewf_info->pool_lock));
+    }
     libewf_handle_close(ewf_info->handle, NULL);
     libewf_handle_free(&(ewf_info->handle), NULL);
 
@@ -563,6 +670,30 @@ ewf_open(int a_num_img,
 
     // initialize the read lock
     tsk_init_lock(&(ewf_info->read_lock));
+
+#if defined( HAVE_LIBEWF_V2_API )
+    // Set up the read handle pool, with the handle opened above as the
+    // first handle.
+    tsk_init_lock(&(ewf_info->pool_lock));
+    ewf_info->read_handles[0] = ewf_info->handle;
+    tsk_init_lock(&(ewf_info->read_handle_locks[0]));
+    ewf_info->read_handle_users[0] = 0;
+    ewf_info->num_read_handles = 1;
+    ewf_info->read_handle_open_failed = 0;
+    ewf_info->max_read_handles = TSK_EWF_MAX_READ_HANDLES;
+    {
+        const char *max_handles_env = getenv("TSK_EWF_MAX_HANDLES");
+        if (max_handles_env != NULL) {
+            int max_handles = atoi(max_handles_env);
+            if (max_handles >= 1 && max_handles <= TSK_EWF_MAX_READ_HANDLES) {
+                ewf_info->max_read_handles = max_handles;
+            }
+        }
+    }
+    // Each read uses a handle of the pool with its own lock, so tsk_img_read()
+    // does not need to hold the image cache lock during reads.
+    img_info->read_is_thread_safe = 1;
+#endif
 
     return (img_info);
 }

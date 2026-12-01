@@ -103,14 +103,20 @@ tsk_img_read(TSK_IMG_INFO * a_img_info, TSK_OFF_T a_off,
      * the shared variables in the img type specific INFO structs.
      * grab it now so that it is held before any reads.
      */
-    tsk_take_lock(&(a_img_info->cache_lock));
-
     // if they ask for more than the cache length, skip the cache
     if ((a_len + (a_off % 512)) > TSK_IMG_INFO_CACHE_LEN) {
+        if (a_img_info->read_is_thread_safe) {
+            // The image type does its own locking: read without holding
+            // cache_lock, so that other threads can read concurrently.
+            return tsk_img_read_no_cache(a_img_info, a_off, a_buf, a_len);
+        }
+        tsk_take_lock(&(a_img_info->cache_lock));
         read_count = tsk_img_read_no_cache(a_img_info, a_off, a_buf, a_len);
         tsk_release_lock(&(a_img_info->cache_lock));
         return read_count;
     }
+
+    tsk_take_lock(&(a_img_info->cache_lock));
 
     // TODO: why not just return 0 here (and be POSIX compliant)?
     // and why not check earlier for this condition?
@@ -178,6 +184,70 @@ tsk_img_read(TSK_IMG_INFO * a_img_info, TSK_OFF_T a_off,
         else {
             cache_next = cache_index;
         }
+    }
+
+    // If we didn't find it and the image type supports concurrent reads, read
+    // the cache block WITHOUT holding cache_lock (so that other threads can
+    // read and decompress other parts of the image at the same time), then
+    // put it in the cache.
+    if ((read_count == 0) && a_img_info->read_is_thread_safe) {
+        TSK_OFF_T block_off = (a_off / 512) * 512;
+        size_t read_size = TSK_IMG_INFO_CACHE_LEN;
+        char *block;
+        ssize_t block_len;
+
+        if ((block_off + (TSK_OFF_T) read_size) > a_img_info->size) {
+            read_size = (size_t) (a_img_info->size - block_off);
+        }
+        tsk_release_lock(&(a_img_info->cache_lock));
+
+        if ((block = (char *) tsk_malloc(TSK_IMG_INFO_CACHE_LEN)) == NULL) {
+            return -1;
+        }
+        block_len = a_img_info->read(a_img_info, block_off, block, read_size);
+
+        if (block_len > 0) {
+            // Determine the offset relative to the start of the block and
+            // copy what is available (same rules as the locked path below).
+            TSK_OFF_T rel_off = a_off - block_off;
+            size_t copy_len = len2;
+            if (rel_off > (TSK_OFF_T) block_len) {
+                copy_len = 0;
+            }
+            else if ((rel_off + (TSK_OFF_T) copy_len) > (TSK_OFF_T) block_len) {
+                copy_len = (size_t) (block_len - rel_off);
+            }
+            if (copy_len > 0) {
+                memcpy(a_buf, &block[rel_off], copy_len);
+            }
+            read_count = (ssize_t) copy_len;
+
+            // Store the block in the least recently used (or an unused)
+            // cache entry. Another thread may have cached the same block in
+            // the meantime; a duplicate entry is harmless.
+            tsk_take_lock(&(a_img_info->cache_lock));
+            cache_next = 0;
+            for (cache_index = 0; cache_index < TSK_IMG_INFO_CACHE_NUM; cache_index++) {
+                if (a_img_info->cache_len[cache_index] == 0) {
+                    cache_next = cache_index;
+                    break;
+                }
+                if (a_img_info->cache_age[cache_index] < a_img_info->cache_age[cache_next]) {
+                    cache_next = cache_index;
+                }
+            }
+            memcpy(a_img_info->cache[cache_next], block, (size_t) block_len);
+            a_img_info->cache_off[cache_next] = block_off;
+            a_img_info->cache_len[cache_next] = (size_t) block_len;
+            a_img_info->cache_age[cache_next] = CACHE_AGE;
+            tsk_release_lock(&(a_img_info->cache_lock));
+        }
+        else {
+            // Something went wrong so let's try skipping the cache
+            read_count = tsk_img_read_no_cache(a_img_info, a_off, a_buf, a_len);
+        }
+        free(block);
+        return read_count;
     }
 
     // if we didn't find it, then load it into the cache_next entry

@@ -111,6 +111,17 @@ extern "C" {
         ssize_t(*read) (TSK_IMG_INFO * img, TSK_OFF_T off, char *buf, size_t len);     ///< \internal External progs should call tsk_img_read()
         void (*close) (TSK_IMG_INFO *); ///< \internal Progs should call tsk_img_close()
         void (*imgstat) (TSK_IMG_INFO *, FILE *);       ///< Pointer to file type specific function
+
+        /**
+         * \internal Set to 1 by image types whose read() callback is safe to
+         * call concurrently from several threads without holding cache_lock
+         * (i.e., it does its own locking and does not use the shared
+         * variables protected by cache_lock). tsk_img_read() then only holds
+         * cache_lock while accessing the cache, not during the (possibly
+         * slow, e.g., decompressing) read itself. 0 (the default) keeps the
+         * historical behavior of holding cache_lock during reads.
+         */
+        int read_is_thread_safe;
     };
 
     // open and close functions
