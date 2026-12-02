@@ -3638,6 +3638,17 @@ public class SleuthkitCase {
 	}
 
 	/**
+	 * Checks whether other threads are waiting for the case database, for a
+	 * single-user case. A long writer can then give them a turn by committing
+	 * what it has done so far.
+	 *
+	 * @return True if some thread waits for the lock of the case database.
+	 */
+	boolean isWriteLockContended() {
+		return dbType == DbType.SQLITE && rwLock.hasQueuedThreads();
+	}
+
+	/**
 	 * Acquires a read lock, but only if this is a single-user case. Call this
 	 * method in a try block with a call to the lock release method in an
 	 * associated finally block.
@@ -11981,6 +11992,11 @@ public class SleuthkitCase {
 			connection = connections.getConnection();
 			statement = connection.createStatement();
 			connection.beginTransaction();
+			// SQLite looks for the rows that refer to a deleted row, one deleted row at a time, and
+			// reads the whole table of the referring rows when it has no index for it. Where the
+			// tables are large, for example the events of the timeline, deleting a data source then
+			// takes hours. The indexes that are missing are made for the time of this transaction.
+			List<String> temporaryIndexes = (dbType == DbType.SQLITE) ? ForeignKeyIndexes.createMissing(connection) : new ArrayList<>();
 			// The following delete(s) uses a foreign key delete with cascade in the DB so that it will delete
 			// all associated rows from tsk_object and its children.  For large data sources this may take some time.
 			statement.execute("DELETE FROM tsk_objects WHERE obj_id = " + dataSourceObjectId);
@@ -12003,6 +12019,7 @@ public class SleuthkitCase {
 				statement.execute(deleteOsAcctObjectsQuery);
 			}
 
+			ForeignKeyIndexes.drop(statement, temporaryIndexes);
 			connection.commitTransaction();
 		} catch (SQLException ex) {
 			rollbackTransaction(connection);

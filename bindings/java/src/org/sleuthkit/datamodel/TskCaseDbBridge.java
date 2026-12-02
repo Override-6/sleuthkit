@@ -179,13 +179,41 @@ class TskCaseDbBridge {
         pendingBatches.acquireUninterruptibly();
         lastWrite = writer.submit(() -> {
             try {
-                if (addBatchOfFilesToDb(batch) != 0) {
+                if (writeBatch(batch) != 0) {
                     writeFailed.set(true);
                 }
             } finally {
                 pendingBatches.release();
             }
         });
+    }
+
+    /*
+     * A batch is written in one transaction, which is the fastest way, unless
+     * other threads wait for the case database, as the ingest of the files that
+     * were added already does when ingest is streamed. Then the batch is
+     * written in smaller transactions, in the same order, so that they get
+     * their turn between them instead of after all of the batch.
+     */
+    private static final int CONTENDED_BATCH_SIZE = 2000;
+
+    /**
+     * Writes a batch of files.
+     *
+     * @return 0 if successful, -1 if not; the files after a part that failed
+     *         are not written.
+     */
+    private long writeBatch(List<FileInfo> batch) {
+        int from = 0;
+        while (from < batch.size()) {
+            int to = caseDb.isWriteLockContended() ? Math.min(batch.size(), from + CONTENDED_BATCH_SIZE) : batch.size();
+            List<FileInfo> part = (from == 0 && to == batch.size()) ? batch : new ArrayList<>(batch.subList(from, to));
+            if (addBatchOfFilesToDb(part) != 0) {
+                return -1;
+            }
+            from = to;
+        }
+        return 0;
     }
 
     /**
