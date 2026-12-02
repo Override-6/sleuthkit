@@ -503,8 +503,21 @@ class TskCaseDbBridge {
      *         known.
      */
     private long projectedFiles(long added) {
-        long total = totalInodes.get();
-        long distinct = distinctInodes.get();
+        return projectFiles(added, totalInodes.get(), distinctInodes.get());
+    }
+
+    /**
+     * The projection: the files added per inode seen so far, for all of the
+     * inodes. Until enough inodes are seen to know the ratio, the number of
+     * inodes is the projection; it is never less than the files added.
+     *
+     * @param added    The files added.
+     * @param total    The inodes of the file systems.
+     * @param distinct The inodes that were seen.
+     *
+     * @return The projected number of files, or 0 if there are no inodes.
+     */
+    static long projectFiles(long added, long total, long distinct) {
         if (total <= 0) {
             return 0;
         }

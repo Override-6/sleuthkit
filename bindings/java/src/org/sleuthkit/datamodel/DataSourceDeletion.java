@@ -38,8 +38,11 @@ import java.util.List;
  */
 final class DataSourceDeletion {
 
-    /** The number of files deleted by one statement; progress is reported after each. */
-    private static final int FILES_PER_STATEMENT = 50000;
+    /**
+     * The number of files deleted by one statement; progress is reported after
+     * each. Not final so that a test can use a small number.
+     */
+    static volatile int filesPerStatement = 50000;
 
     private DataSourceDeletion() {
     }
@@ -73,7 +76,7 @@ final class DataSourceDeletion {
             // The objects of the files: this deletes the files, and with them
             // their results, tags and so on, and the files below a folder.
             statement.execute("DELETE FROM tsk_objects WHERE obj_id IN (SELECT obj_id FROM tsk_files "
-                    + "WHERE data_source_obj_id = " + dataSourceObjectId + " LIMIT " + FILES_PER_STATEMENT + ")");
+                    + "WHERE data_source_obj_id = " + dataSourceObjectId + " LIMIT " + filesPerStatement + ")");
             long remaining = count(statement, "SELECT count(*) FROM tsk_files WHERE data_source_obj_id = " + dataSourceObjectId);
             report(progress, DataSourceDeletionProgress.Stage.FILES, Math.max(0, total - remaining), total);
             if (remaining == 0) {
