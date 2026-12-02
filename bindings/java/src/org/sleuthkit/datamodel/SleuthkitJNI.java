@@ -63,6 +63,21 @@ public class SleuthkitJNI {
 	private static final ReadWriteLock tskLock = new ReentrantReadWriteLock();
 
 	/*
+	 * What is needed to open again the chain of handles of an APFS file system
+	 * (see ApfsReplicas): the paths and sector size of an image, and the offset
+	 * of a pool.
+	 */
+	private static final Map<Long, Object[]> imageOpenInfo = new java.util.concurrent.ConcurrentHashMap<>();
+	private static final Map<Long, Long> poolOffsets = new java.util.concurrent.ConcurrentHashMap<>();
+
+	/**
+	 * Reads from the start of a file, for ApfsReplicas, which holds the locks.
+	 */
+	static int readFileFromStart(long fileHandle, byte[] readBuffer, long offset, long len) throws TskCoreException {
+		return readFileNat(fileHandle, readBuffer, offset, TSK_FS_FILE_READ_OFFSET_TYPE_ENUM.START_OF_FILE.getValue(), len);
+	}
+
+	/*
 	 * Loads the SleuthKit libraries.
 	 */
 	static {
@@ -145,7 +160,7 @@ public class SleuthkitJNI {
 		 * 
 		 * Access to this list should be guarded by cacheLock.
 		 */
-		private static final List<Long> poolFileHandles = new ArrayList<>();
+		private static final Set<Long> poolFileHandles = new HashSet<>();
 		
 		/**
 		 * Create the empty cache for a new case
@@ -323,6 +338,10 @@ public class SleuthkitJNI {
 					}
 				}
 				
+				for (Long poolFsHandle : getCaseHandles(caseIdentifier).poolFsList) {
+					ApfsReplicas.closeFor(poolFsHandle);
+				}
+
 				/*
 				 * Clear out the list of pool file systems.
 				 */
@@ -906,6 +925,7 @@ public class SleuthkitJNI {
 					HandleCache.getCaseHandles(nonNullCaseIdentifer).fsHandleCache.put(imageHandle, new HashMap<>());
 					HandleCache.getCaseHandles(nonNullCaseIdentifer).imageHandleCache.put(imageKey, imageHandle);
 				}
+				imageOpenInfo.put(imageHandle, new Object[]{imageFiles.clone(), sSize});
 			}
 			return imageHandle;
 		} finally {
@@ -1143,6 +1163,7 @@ public class SleuthkitJNI {
 				} else {
 					//returned long is ptr to pool Handle object in tsk
 					long poolHandle = openPoolNat(imgHandle, offset);
+					poolOffsets.put(poolHandle, offset);
 					poolCacheForImage.put(offset, poolHandle);
 					return poolHandle;
 				}
@@ -1260,6 +1281,11 @@ public class SleuthkitJNI {
 					//cache it
 					imgOffSetToFsHandle.put(poolBlock, fsHandle);
 					HandleCache.getCaseHandles(caseIdentifier).poolFsList.add(fsHandle);
+					Object[] imageInfo = imageOpenInfo.get(imgHandle);
+					Long poolOffset = poolOffsets.get(poolHandle);
+					if (imageInfo != null && poolOffset != null) {
+						ApfsReplicas.register(fsHandle, (String[]) imageInfo[0], (Integer) imageInfo[1], poolOffset, poolBlock, fsOffset);
+					}
 				}
 			}
 			return fsHandle;
@@ -1306,13 +1332,21 @@ public class SleuthkitJNI {
 				withinPool = true;
 			}
 		}
+		final ApfsReplicas replicas = withinPool ? ApfsReplicas.forFileSystem(fsHandle) : null;
 		
 		/*
 		 * The current APFS code is not thread-safe. To compensate, we make any
 		 * reads to the APFS pool single-threaded by obtaining a write
 		 * lock instead of a read lock.
 		 */
-		if (withinPool) {
+		/*
+		 * With replicas (see ApfsReplicas) the file is opened with the lock of the
+		 * first replica, and not with the write lock that stops all other reads.
+		 */
+		if (replicas != null) {
+			getTSKReadLock();
+			replicas.lockFirst();
+		} else if (withinPool) {
 			getTSKWriteLock();
 		} else {
 			getTSKReadLock();
@@ -1334,9 +1368,15 @@ public class SleuthkitJNI {
 					HandleCache.poolFileHandles.add(fileHandle);
 				}
 			}
+			if (replicas != null) {
+				replicas.addFile(fileHandle, fileId, attrType.getValue(), convertSignedToUnsigned(attrId));
+			}
 			return fileHandle;
 		} finally {
-			if (withinPool) {
+			if (replicas != null) {
+				replicas.unlockFirst();
+				releaseTSKReadLock();
+			} else if (withinPool) {
 				releaseTSKWriteLock();
 			} else {
 				releaseTSKReadLock();
@@ -1484,6 +1524,15 @@ public class SleuthkitJNI {
 		getTSKReadLock();
 		try {
 			//returned byte[] is the data buffer
+			ApfsReplicas replicas = ApfsReplicas.forFileSystem(fsHandle);
+			if (replicas != null) {
+				replicas.lockFirst();
+				try {
+					return readFsNat(fsHandle, readBuffer, offset, len);
+				} finally {
+					replicas.unlockFirst();
+				}
+			}
 			return readFsNat(fsHandle, readBuffer, offset, len);
 		} finally {
 			releaseTSKReadLock();
@@ -1524,6 +1573,22 @@ public class SleuthkitJNI {
 	 *                          TSK
 	 */
 	public static int readFile(long fileHandle, byte[] readBuffer, long offset, long len) throws TskCoreException {
+		/*
+		 * A file of an APFS file system with replicas is read through a replica
+		 * that is free, and many threads can read at once (see ApfsReplicas).
+		 */
+		final ApfsReplicas.PoolFile poolFile = ApfsReplicas.forFile(fileHandle);
+		if (poolFile != null) {
+			getTSKReadLock();
+			try {
+				if (!HandleCache.isValidFileHandle(fileHandle)) {
+					throw new TskCoreException(HandleCache.INVALID_FILE_HANDLE);
+				}
+				return ApfsReplicas.replicasOfFile(fileHandle).read(poolFile, readBuffer, offset, len);
+			} finally {
+				releaseTSKReadLock();
+			}
+		}
 		boolean withinPool = false;
 		synchronized (HandleCache.cacheLock) {
 			if (HandleCache.poolFileHandles.contains(fileHandle)) {
@@ -1603,7 +1668,17 @@ public class SleuthkitJNI {
 			try {
 				java.io.File tmp = java.io.File.createTempFile("tsk", ".txt");
 
-				saveFileMetaDataTextNat(fileHandle, tmp.getAbsolutePath());
+				ApfsReplicas replicasOfFile = ApfsReplicas.replicasOfFile(fileHandle);
+				if (replicasOfFile != null) {
+					replicasOfFile.lockFirst();
+				}
+				try {
+					saveFileMetaDataTextNat(fileHandle, tmp.getAbsolutePath());
+				} finally {
+					if (replicasOfFile != null) {
+						replicasOfFile.unlockFirst();
+					}
+				}
 
 				FileReader fr = new FileReader(tmp.getAbsolutePath());
 				BufferedReader textReader = new BufferedReader(fr);
@@ -1644,6 +1719,23 @@ public class SleuthkitJNI {
 	 * @param skCase     the case containing the file
 	 */
 	public static void closeFile(long fileHandle, SleuthkitCase skCase) {		
+		final ApfsReplicas.PoolFile poolFile = ApfsReplicas.forFile(fileHandle);
+		if (poolFile != null) {
+			getTSKReadLock();
+			try {
+				synchronized (HandleCache.cacheLock) {
+					if (!HandleCache.isValidFileHandle(fileHandle)) {
+						return;
+					}
+					HandleCache.removeFileHandle(fileHandle, skCase);
+					HandleCache.poolFileHandles.remove(fileHandle);
+				}
+				ApfsReplicas.replicasOfFile(fileHandle).closeFile(poolFile);
+			} finally {
+				releaseTSKReadLock();
+			}
+			return;
+		}
 		boolean withinPool = false;
 		synchronized (HandleCache.cacheLock) {
 			if (HandleCache.poolFileHandles.contains(fileHandle)) {
@@ -2243,21 +2335,21 @@ public class SleuthkitJNI {
 
 	private static native long finishAddImgNat(long process) throws TskCoreException;
 
-	private static native long openImgNat(String[] imgPath, int splits, int sSize) throws TskCoreException;
+	static native long openImgNat(String[] imgPath, int splits, int sSize) throws TskCoreException;
 
 	private static native long openVsNat(long imgHandle, long vsOffset) throws TskCoreException;
 
 	private static native long openVolNat(long vsHandle, long volId) throws TskCoreException;
 	
-	private static native long openPoolNat(long imgHandle, long offset) throws TskCoreException;
+	static native long openPoolNat(long imgHandle, long offset) throws TskCoreException;
 	
-	private static native long getImgInfoForPoolNat(long poolHandle, long poolOffset) throws TskCoreException;
+	static native long getImgInfoForPoolNat(long poolHandle, long poolOffset) throws TskCoreException;
 	
-	private static native long openFsNat(long imgHandle, long fsId) throws TskCoreException;
+	static native long openFsNat(long imgHandle, long fsId) throws TskCoreException;
 	
 	private static native long openFsDecryptNat(long imgHandle, long fsId, String password) throws TskCoreException;
 
-	private static native long openFileNat(long fsHandle, long fileId, int attrType, int attrId) throws TskCoreException;
+	static native long openFileNat(long fsHandle, long fileId, int attrType, int attrId) throws TskCoreException;
 
 	private static native int readImgNat(long imgHandle, byte[] readBuffer, long offset, long len) throws TskCoreException;
 
@@ -2287,15 +2379,15 @@ public class SleuthkitJNI {
 	
 	private static native String getCollectionDetailsForImageNat(long imgHandle);
 
-	private static native void closeImgNat(long imgHandle);
+	static native void closeImgNat(long imgHandle);
 	
-	private static native void closePoolNat(long poolHandle);
+	static native void closePoolNat(long poolHandle);
 
 	private static native void closeVsNat(long vsHandle);
 
-	private static native void closeFsNat(long fsHandle);
+	static native void closeFsNat(long fsHandle);
 
-	private static native void closeFileNat(long fileHandle);
+	static native void closeFileNat(long fileHandle);
 
 	private static native long findDeviceSizeNat(String devicePath) throws TskCoreException;
 

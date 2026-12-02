@@ -378,3 +378,39 @@ measured:
   per file;
 - walking several directories at once, which would need the file system code to
   be thread safe and would change the order of object IDs.
+
+## 12. Reading APFS files with several threads
+
+**Problem.** The APFS code of TSK is not thread-safe: a pool keeps a cache of
+blocks (`APFSPool::_block_cache`, a plain `unordered_map`) shared by all that
+read through it, and the blocks are shared with `lw_shared_ptr`, whose count is
+not atomic. The data model made every read inside a pool take the exclusive
+lock of `SleuthkitJNI`, so on a macOS image only one thread read at a time and
+all the other threads of the analysis, and the reads of the whole image by the
+integrity module, waited behind it (in a dump of the threads, 19 of 20 file
+threads and the rest waited on that lock).
+
+**Change.** `ApfsReplicas` opens the same chain of handles (image, pool, file
+system) several times, the replicas, which share nothing in the native code.
+A read of a file takes the shared lock of `SleuthkitJNI`, as the reads of other
+file systems do, and the lock of one replica, the one that is free or the one
+that the thread prefers; reads through different replicas run at the same time.
+The files are opened in a replica when it first reads them. The replicas are
+opened when first needed, and closed with the case. If one can't be opened, the
+reads go through the others. The number is half of the processors, from 2 to 8;
+`-Dtsk.apfs.replicas=1` gives the old way.
+
+**Measured** (the macOS image of the case, 10.7 GB x 5 segments, with another
+analysis running on the same computer; files sampled evenly, first 4 MB of each,
+MD5 of what was read): 30,000 files, 768 MB.
+
+| Way | Time |
+|---|---|
+| 1 replica (old), 8 threads | 25.5 s |
+| 8 replicas, 16 threads | 13.4 s |
+| 4 replicas, 16 threads | 11.7 s |
+
+The MD5 of all of the reads is the same in the three runs (and in runs of 400
+and 6,000 files). The speed is not that of the number of replicas, as the disk
+and the other analysis were using the computer; no measurement of a full
+analysis was done.
