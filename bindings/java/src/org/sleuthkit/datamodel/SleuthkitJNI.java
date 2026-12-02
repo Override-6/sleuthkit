@@ -319,6 +319,14 @@ public class SleuthkitJNI {
 		private static void closeHandlesAndClearCache(String caseIdentifier) throws TskCoreException {
 			synchronized (cacheLock) {
 				/*
+				 * Close the replicas of the APFS file systems, and the files that
+				 * are open in them, before the file systems themselves.
+				 */
+				for (Long poolFsHandle : getCaseHandles(caseIdentifier).poolFsList) {
+					ApfsReplicas.closeFor(poolFsHandle);
+				}
+
+				/*
 				 * Close any cached file system handles.
 				 */
 				for (Map<Long, Long> imageToFsMap : getCaseHandles(caseIdentifier).fsHandleCache.values()) {
@@ -326,6 +334,9 @@ public class SleuthkitJNI {
 						// First close all open file handles for the file system.
 						if (getCaseHandles(caseIdentifier).fileSystemToFileHandles.containsKey(fsHandle)) {
 							for (Long fileHandle : getCaseHandles(caseIdentifier).fileSystemToFileHandles.get(fsHandle)) {
+								if (fileHandle < 0) {
+									continue; // a file of an APFS file system with replicas, closed with them
+								}
 								// Update the cache of file handles contained in pools
 								if (poolFileHandles.contains(fileHandle)) {
 									poolFileHandles.remove(fileHandle);
@@ -338,10 +349,6 @@ public class SleuthkitJNI {
 					}
 				}
 				
-				for (Long poolFsHandle : getCaseHandles(caseIdentifier).poolFsList) {
-					ApfsReplicas.closeFor(poolFsHandle);
-				}
-
 				/*
 				 * Clear out the list of pool file systems.
 				 */
@@ -1344,9 +1351,19 @@ public class SleuthkitJNI {
 		 * first replica, and not with the write lock that stops all other reads.
 		 */
 		if (replicas != null) {
-			getTSKReadLock();
-			replicas.lockFirst();
-		} else if (withinPool) {
+			/*
+			 * No native file is opened here: it is opened by the replica that reads
+			 * the file, so opening and reading do not wait for one lock.
+			 */
+			long handle = ApfsReplicas.newFileHandle();
+			replicas.addFile(handle, fileId, attrType.getValue(), convertSignedToUnsigned(attrId));
+			synchronized (HandleCache.cacheLock) {
+				String caseIdentifier = (skCase == null) ? HandleCache.getDefaultCaseIdentifier() : skCase.getCaseHandleIdentifier();
+				HandleCache.addFileHandle(caseIdentifier, handle, fsHandle);
+			}
+			return handle;
+		}
+		if (withinPool) {
 			getTSKWriteLock();
 		} else {
 			getTSKReadLock();
@@ -1368,15 +1385,9 @@ public class SleuthkitJNI {
 					HandleCache.poolFileHandles.add(fileHandle);
 				}
 			}
-			if (replicas != null) {
-				replicas.addFile(fileHandle, fileId, attrType.getValue(), convertSignedToUnsigned(attrId));
-			}
 			return fileHandle;
 		} finally {
-			if (replicas != null) {
-				replicas.unlockFirst();
-				releaseTSKReadLock();
-			} else if (withinPool) {
+			if (withinPool) {
 				releaseTSKWriteLock();
 			} else {
 				releaseTSKReadLock();
@@ -1670,14 +1681,9 @@ public class SleuthkitJNI {
 
 				ApfsReplicas replicasOfFile = ApfsReplicas.replicasOfFile(fileHandle);
 				if (replicasOfFile != null) {
-					replicasOfFile.lockFirst();
-				}
-				try {
+					replicasOfFile.saveMetaData(ApfsReplicas.forFile(fileHandle), tmp.getAbsolutePath());
+				} else {
 					saveFileMetaDataTextNat(fileHandle, tmp.getAbsolutePath());
-				} finally {
-					if (replicasOfFile != null) {
-						replicasOfFile.unlockFirst();
-					}
 				}
 
 				FileReader fr = new FileReader(tmp.getAbsolutePath());
@@ -2363,7 +2369,7 @@ public class SleuthkitJNI {
 
 	private static native int readFileNat(long fileHandle, byte[] readBuffer, long offset, int offset_type, long len) throws TskCoreException;
 
-	private static native int saveFileMetaDataTextNat(long fileHandle, String fileName) throws TskCoreException;
+	static native int saveFileMetaDataTextNat(long fileHandle, String fileName) throws TskCoreException;
 	
 	private static native String[] getPathsForImageNat(long imgHandle);
 	

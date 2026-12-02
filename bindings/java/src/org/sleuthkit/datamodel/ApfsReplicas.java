@@ -93,18 +93,19 @@ final class ApfsReplicas {
     static final class PoolFile {
 
         private final ApfsReplicas owner;
+        private final long id;
         private final long fileId;
         private final int attrType;
         private final int attrId;
-        private final long[] handles; // each is changed only with the lock of its replica
+        private final java.util.concurrent.atomic.AtomicLongArray handles; // each is changed only with the lock of its replica
 
         private PoolFile(ApfsReplicas owner, int replicaCount, long fileHandle, long fileId, int attrType, int attrId) {
             this.owner = owner;
+            this.id = fileHandle;
             this.fileId = fileId;
             this.attrType = attrType;
             this.attrId = attrId;
-            this.handles = new long[replicaCount];
-            this.handles[0] = fileHandle;
+            this.handles = new java.util.concurrent.atomic.AtomicLongArray(replicaCount);
         }
     }
 
@@ -153,6 +154,29 @@ final class ApfsReplicas {
         return BY_FILE_HANDLE.get(fileHandle);
     }
 
+    private static final java.util.concurrent.atomic.AtomicLong NEXT_FILE_HANDLE = new java.util.concurrent.atomic.AtomicLong(-1);
+
+    /**
+     * A handle for a file of the file system. It is not a native handle, as no
+     * native file is opened until the file is read, and in the replica that
+     * reads it: it is negative, and a native handle never is.
+     */
+    static long newFileHandle() {
+        return NEXT_FILE_HANDLE.getAndDecrement();
+    }
+
+    /**
+     * Saves the metadata text of a file, through a replica.
+     */
+    void saveMetaData(PoolFile file, String path) throws TskCoreException {
+        int index = acquire();
+        try {
+            SleuthkitJNI.saveFileMetaDataTextNat(fileHandle(file, index), path);
+        } finally {
+            slots[index].lock.unlock();
+        }
+    }
+
     /**
      * Takes the lock of the first replica, for what uses the first handles
      * directly.
@@ -194,14 +218,18 @@ final class ApfsReplicas {
      */
     void closeFile(PoolFile file) {
         files.remove(file);
-        BY_FILE_HANDLE.remove(file.handles[0]);
+        BY_FILE_HANDLE.remove(file.id);
         for (int i = 0; i < slots.length; i++) {
+            if (file.handles.get(i) == 0) {
+                continue; // not open in this replica: do not wait for the lock of a replica that is reading
+            }
             Slot slot = slots[i];
             slot.lock.lock();
             try {
-                if (file.handles[i] != 0) {
-                    SleuthkitJNI.closeFileNat(file.handles[i]);
-                    file.handles[i] = 0;
+                long handle = file.handles.get(i);
+                if (handle != 0) {
+                    SleuthkitJNI.closeFileNat(handle);
+                    file.handles.set(i, 0);
                 }
             } finally {
                 slot.lock.unlock();
@@ -280,10 +308,12 @@ final class ApfsReplicas {
     }
 
     private long fileHandle(PoolFile file, int index) throws TskCoreException {
-        if (file.handles[index] == 0) {
-            file.handles[index] = SleuthkitJNI.openFileNat(slots[index].fsHandle, file.fileId, file.attrType, file.attrId);
+        long handle = file.handles.get(index);
+        if (handle == 0) {
+            handle = SleuthkitJNI.openFileNat(slots[index].fsHandle, file.fileId, file.attrType, file.attrId);
+            file.handles.set(index, handle);
         }
-        return file.handles[index];
+        return handle;
     }
 
     /**
@@ -297,11 +327,11 @@ final class ApfsReplicas {
             return;
         }
         for (PoolFile file : new ArrayList<>(replicas.files)) {
-            BY_FILE_HANDLE.remove(file.handles[0]);
-            for (int i = 1; i < replicas.slots.length; i++) {
-                if (file.handles[i] != 0) {
-                    SleuthkitJNI.closeFileNat(file.handles[i]);
-                    file.handles[i] = 0;
+            BY_FILE_HANDLE.remove(file.id);
+            for (int i = 0; i < replicas.slots.length; i++) {
+                if (file.handles.get(i) != 0) {
+                    SleuthkitJNI.closeFileNat(file.handles.get(i));
+                    file.handles.set(i, 0);
                 }
             }
         }
