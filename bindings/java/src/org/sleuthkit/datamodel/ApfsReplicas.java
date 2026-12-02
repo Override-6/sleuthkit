@@ -214,6 +214,18 @@ final class ApfsReplicas {
     }
 
     /**
+     * Reads the slack of a file through a replica.
+     */
+    int readSlack(PoolFile file, byte[] buffer, long offset, long len) throws TskCoreException {
+        int index = acquire();
+        try {
+            return SleuthkitJNI.readFileFromSlack(fileHandle(file, index), buffer, offset, len);
+        } finally {
+            slots[index].lock.unlock();
+        }
+    }
+
+    /**
      * Closes the handles of a file in all of the replicas.
      */
     void closeFile(PoolFile file) {

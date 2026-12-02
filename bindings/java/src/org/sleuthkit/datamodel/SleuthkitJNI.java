@@ -71,6 +71,13 @@ public class SleuthkitJNI {
 	private static final Map<Long, Long> poolOffsets = new java.util.concurrent.ConcurrentHashMap<>();
 
 	/**
+	 * Reads from the slack of a file, for ApfsReplicas, which holds the locks.
+	 */
+	static int readFileFromSlack(long fileHandle, byte[] readBuffer, long offset, long len) throws TskCoreException {
+		return readFileNat(fileHandle, readBuffer, offset, TSK_FS_FILE_READ_OFFSET_TYPE_ENUM.START_OF_SLACK.getValue(), len);
+	}
+
+	/**
 	 * Reads from the start of a file, for ApfsReplicas, which holds the locks.
 	 */
 	static int readFileFromStart(long fileHandle, byte[] readBuffer, long offset, long len) throws TskCoreException {
@@ -1653,6 +1660,10 @@ public class SleuthkitJNI {
 				throw new TskCoreException(HandleCache.INVALID_FILE_HANDLE);
 			}
 
+			ApfsReplicas.PoolFile poolFile = ApfsReplicas.forFile(fileHandle);
+			if (poolFile != null) {
+				return ApfsReplicas.replicasOfFile(fileHandle).readSlack(poolFile, readBuffer, offset, len);
+			}
 			return readFileNat(fileHandle, readBuffer, offset, TSK_FS_FILE_READ_OFFSET_TYPE_ENUM.START_OF_SLACK.getValue(), len);
 		} finally {
 			releaseTSKReadLock();
