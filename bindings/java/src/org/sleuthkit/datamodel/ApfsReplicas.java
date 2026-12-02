@@ -78,6 +78,8 @@ final class ApfsReplicas {
     private static final class Slot {
 
         final ReentrantLock lock = new ReentrantLock();
+        /** Handles of files to close, left by threads that did not want to wait for the lock. */
+        final java.util.concurrent.ConcurrentLinkedQueue<Long> pendingClose = new java.util.concurrent.ConcurrentLinkedQueue<>();
         long imageHandle;
         long poolHandle;
         long poolImageHandle;
@@ -236,16 +238,29 @@ final class ApfsReplicas {
                 continue; // not open in this replica: do not wait for the lock of a replica that is reading
             }
             Slot slot = slots[i];
-            slot.lock.lock();
-            try {
-                long handle = file.handles.get(i);
-                if (handle != 0) {
-                    SleuthkitJNI.closeFileNat(handle);
-                    file.handles.set(i, 0);
-                }
-            } finally {
-                slot.lock.unlock();
+            long handle = file.handles.getAndSet(i, 0);
+            if (handle == 0) {
+                continue;
             }
+            if (slot.lock.tryLock()) {
+                try {
+                    SleuthkitJNI.closeFileNat(handle);
+                } finally {
+                    slot.lock.unlock();
+                }
+            } else {
+                // The replica is reading: closing does not wait for it, the
+                // next thread that holds its lock closes the handle.
+                slot.pendingClose.add(handle);
+            }
+        }
+    }
+
+    /** Closes the handles that were left to close; the caller holds the lock of the slot. */
+    private static void closePending(Slot slot) {
+        Long handle;
+        while ((handle = slot.pendingClose.poll()) != null) {
+            SleuthkitJNI.closeFileNat(handle);
         }
     }
 
@@ -263,6 +278,7 @@ final class ApfsReplicas {
             }
             if (slot.lock.tryLock()) {
                 if (ensureOpen(slot)) {
+                    closePending(slot);
                     return index;
                 }
                 slot.lock.unlock();
@@ -276,6 +292,7 @@ final class ApfsReplicas {
             index = 0;
             slots[0].lock.lock();
         }
+        closePending(slots[index]);
         return index;
     }
 
@@ -348,6 +365,9 @@ final class ApfsReplicas {
             }
         }
         replicas.files.clear();
+        for (Slot slot : replicas.slots) {
+            closePending(slot);
+        }
         for (int i = 1; i < replicas.slots.length; i++) {
             Slot slot = replicas.slots[i];
             if (slot.open) {
