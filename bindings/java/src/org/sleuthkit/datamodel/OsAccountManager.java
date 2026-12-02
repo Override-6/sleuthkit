@@ -42,7 +42,6 @@ import org.sleuthkit.datamodel.OsAccount.OsAccountType;
 import org.sleuthkit.datamodel.OsAccount.OsAccountAttribute;
 import org.sleuthkit.datamodel.OsAccountRealmManager.OsRealmUpdateResult;
 import org.sleuthkit.datamodel.OsAccountRealmManager.OsRealmUpdateStatus;
-import org.sleuthkit.datamodel.SleuthkitCase.CaseDbConnection;
 import org.sleuthkit.datamodel.SleuthkitCase.CaseDbTransaction;
 import org.sleuthkit.datamodel.TskEvent.OsAccountsUpdatedTskEvent;
 import static org.sleuthkit.datamodel.WindowsAccountUtils.isWindowsWellKnownSid;

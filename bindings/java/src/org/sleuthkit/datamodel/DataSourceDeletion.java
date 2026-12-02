@@ -57,7 +57,7 @@ final class DataSourceDeletion {
      *
      * @throws SQLException If a statement failed.
      */
-    static List<String> deleteContent(SleuthkitCase.CaseDbConnection connection, Statement statement,
+    static List<String> deleteContent(CaseDbConnection connection, Statement statement,
             long dataSourceObjectId, DataSourceDeletionProgress progress) throws SQLException {
         report(progress, DataSourceDeletionProgress.Stage.PREPARING, 0, 0);
         List<String> temporaryIndexes = ForeignKeyIndexes.createMissing(connection);

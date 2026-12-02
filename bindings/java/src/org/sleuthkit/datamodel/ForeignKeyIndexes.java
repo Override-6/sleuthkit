@@ -53,7 +53,7 @@ final class ForeignKeyIndexes {
      *
      * @throws SQLException If the indexes could not be made.
      */
-    static List<String> createMissing(SleuthkitCase.CaseDbConnection connection) throws SQLException {
+    static List<String> createMissing(CaseDbConnection connection) throws SQLException {
         List<String[]> missing = new ArrayList<>(); // table, column
         try (Statement statement = connection.createStatement()) {
             List<String> tables = new ArrayList<>();

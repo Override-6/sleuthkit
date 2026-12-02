@@ -721,7 +721,7 @@ class TskCaseDbBridge {
         private final Set<Long> parentIds = new HashSet<>();
         private long nextObjId;
 
-        BulkFileInsert(SleuthkitCase.CaseDbConnection connection) throws SQLException {
+        BulkFileInsert(CaseDbConnection connection) throws SQLException {
             objectInsert = connection.getPreparedStatement("INSERT INTO tsk_objects (obj_id, par_obj_id, type) VALUES (?, ?, ?)", Statement.NO_GENERATED_KEYS); //NON-NLS
             fileInsert = connection.getPreparedStatement(FILE_INSERT_SQL, Statement.NO_GENERATED_KEYS);
             objectInsert.clearBatch();
@@ -1168,7 +1168,7 @@ class TskCaseDbBridge {
 			boolean hasLayout,  CaseDbTransaction transaction) throws TskCoreException {
 
 		try {
-			SleuthkitCase.CaseDbConnection connection = transaction.getConnection();
+			CaseDbConnection connection = transaction.getConnection();
 			
 			// Insert a row for the local/logical file into the tsk_objects table.
 			// INSERT INTO tsk_objects (par_obj_id, type) VALUES (?, ?)
@@ -1333,7 +1333,7 @@ class TskCaseDbBridge {
 			CaseDbTransaction transaction) throws TskCoreException {
 		try {
 			// Insert a row for the Image into the tsk_objects table.
-			SleuthkitCase.CaseDbConnection connection = transaction.getConnection();
+			CaseDbConnection connection = transaction.getConnection();
 			long newObjId = caseDb.addObject(0, TskData.ObjectType.IMG.getObjectType(), connection);
 
 			// Add a row to tsk_image_info
@@ -1385,7 +1385,7 @@ class TskCaseDbBridge {
 	private void addImageNameToDb(long objId, String name, long sequence,
 			CaseDbTransaction transaction) throws TskCoreException {
 		try {
-			SleuthkitCase.CaseDbConnection connection = transaction.getConnection();
+			CaseDbConnection connection = transaction.getConnection();
 			
 			String imageNameSql = "INSERT INTO tsk_image_names (obj_id, name, sequence) VALUES (?, ?, ?)"; // NON-NLS
 			PreparedStatement preparedStatement = connection.getPreparedStatement(imageNameSql, Statement.NO_GENERATED_KEYS);
@@ -1413,7 +1413,7 @@ class TskCaseDbBridge {
 	void addLayoutFileRangeToDb(long objId, long byteStart, long byteLen,
 			long seq, CaseDbTransaction transaction) throws TskCoreException {
 		try {
-			SleuthkitCase.CaseDbConnection connection = transaction.getConnection();
+			CaseDbConnection connection = transaction.getConnection();
 
 			String insertRangeSql = "INSERT INTO tsk_file_layout (obj_id, byte_start, byte_len, sequence) " //NON-NLS
 				+ "VALUES (?, ?, ?, ?)";

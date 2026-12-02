@@ -493,7 +493,7 @@ public class Image extends AbstractContent implements DataSource {
 	 */
 	@Override
 	public long getContentSize(SleuthkitCase sleuthkitCase) throws TskCoreException {
-		SleuthkitCase.CaseDbConnection connection;
+		CaseDbConnection connection;
 		Statement statement = null;
 		ResultSet resultSet = null;
 		long contentSize = 0;

@@ -629,7 +629,7 @@ public abstract class AbstractFile extends AbstractContent {
 		}
 		boolean isLocalTransaction = Objects.isNull(caseDbTransaction);
 		SleuthkitCase.CaseDbTransaction localTransaction = isLocalTransaction ? getSleuthkitCase().beginTransaction() : null;
-		SleuthkitCase.CaseDbConnection connection = isLocalTransaction ? localTransaction.getConnection() : caseDbTransaction.getConnection();
+		CaseDbConnection connection = isLocalTransaction ? localTransaction.getConnection() : caseDbTransaction.getConnection();
 
 		try {
 			for (final Attribute attribute : attributes) {
@@ -1526,7 +1526,7 @@ public abstract class AbstractFile extends AbstractContent {
 		}
 		updateSql = "UPDATE tsk_files SET " + updateSql + " WHERE obj_id = " + this.getId();
 
-		SleuthkitCase.CaseDbConnection connection = transaction.getConnection();
+		CaseDbConnection connection = transaction.getConnection();
 		try (Statement statement = connection.createStatement()) {
 			connection.executeUpdate(statement, updateSql);
 			md5HashDirty = false;

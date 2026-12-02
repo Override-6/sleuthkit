@@ -30,7 +30,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.sleuthkit.datamodel.Host.HostDbStatus;
-import org.sleuthkit.datamodel.SleuthkitCase.CaseDbConnection;
 import org.sleuthkit.datamodel.SleuthkitCase.CaseDbTransaction;
 import org.sleuthkit.datamodel.TskEvent.HostsUpdatedTskEvent;
 import org.sleuthkit.datamodel.TskEvent.HostsDeletedTskEvent;

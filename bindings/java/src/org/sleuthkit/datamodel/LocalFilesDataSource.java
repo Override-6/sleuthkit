@@ -159,7 +159,7 @@ public class LocalFilesDataSource extends VirtualDirectory implements DataSource
 	 *                          data from the database.
 	 */
 	static long getContentSize(SleuthkitCase sleuthkitCase, long dataSourceObjId) throws TskCoreException {
-		SleuthkitCase.CaseDbConnection connection;
+		CaseDbConnection connection;
 		Statement statement = null;
 		ResultSet resultSet = null;
 		long contentSize = 0;

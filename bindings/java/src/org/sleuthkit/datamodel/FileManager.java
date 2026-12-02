@@ -62,7 +62,7 @@ public class FileManager {
 		}
 		
 		skCase.acquireSingleUserCaseReadLock();
-		try (SleuthkitCase.CaseDbConnection connection = skCase.getConnection()) {
+		try (CaseDbConnection connection = skCase.getConnection()) {
 			PreparedStatement statement = connection.getPreparedStatement(query, Statement.RETURN_GENERATED_KEYS);
 			statement.clearParameters();
 			statement.setLong(1, parentId);
@@ -108,7 +108,7 @@ public class FileManager {
 		
 		String query = "";
 		skCase.acquireSingleUserCaseReadLock();
-		try (SleuthkitCase.CaseDbConnection connection = skCase.getConnection()) {
+		try (CaseDbConnection connection = skCase.getConnection()) {
 			PreparedStatement statement;
 			if (ext.isEmpty()) {
 				// LOWER(name) = LOWER(?) only adds the use of the index on it

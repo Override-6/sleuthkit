@@ -35,7 +35,6 @@ import java.util.List;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
-import org.sleuthkit.datamodel.SleuthkitCase.CaseDbConnection;
 import org.sleuthkit.datamodel.SleuthkitCase.CaseDbTransaction;
 import static org.sleuthkit.datamodel.SleuthkitCase.closeStatement;
 import org.sleuthkit.datamodel.TskData.DbType;
@@ -95,7 +94,7 @@ public final class CaseDbAccessManager {
 	public boolean columnExists(String tableName, String columnName) throws TskCoreException {
 		
 		boolean doesColumnExists = false;
-		CaseDbTransaction localTrans = tskDB.beginTransaction();
+		SleuthkitCase.CaseDbTransaction localTrans = tskDB.beginTransaction();
         try {
 			doesColumnExists = columnExists(tableName, columnName, localTrans);
 			localTrans.commit();
@@ -124,7 +123,7 @@ public final class CaseDbAccessManager {
 	 * @return true if the column already exists, false otherwise
 	 * @throws TskCoreException 
 	 */
-	public boolean columnExists(String tableName, String columnName, CaseDbTransaction transaction) throws TskCoreException {
+	public boolean columnExists(String tableName, String columnName, SleuthkitCase.CaseDbTransaction transaction) throws TskCoreException {
 		
 		boolean columnExists = false;
         Statement statement = null;
@@ -177,7 +176,7 @@ public final class CaseDbAccessManager {
 	public boolean tableExists(String tableName) throws TskCoreException {
 		
 		boolean doesTableExist = false;
-		CaseDbTransaction localTrans = tskDB.beginTransaction();
+		SleuthkitCase.CaseDbTransaction localTrans = tskDB.beginTransaction();
         try {
 			doesTableExist = tableExists(tableName, localTrans);
 			localTrans.commit();
@@ -205,7 +204,7 @@ public final class CaseDbAccessManager {
 	 * @return true if the table already exists, false otherwise
 	 * @throws TskCoreException 
 	 */
-	public boolean tableExists(String tableName, CaseDbTransaction transaction) throws TskCoreException {
+	public boolean tableExists(String tableName, SleuthkitCase.CaseDbTransaction transaction) throws TskCoreException {
 		
 		boolean tableExists = false;
         Statement statement = null;
@@ -285,7 +284,7 @@ public final class CaseDbAccessManager {
 	 */
 	public void alterTable(final String tableName, final String alterSQL) throws TskCoreException {
 		
-		CaseDbTransaction localTrans = tskDB.beginTransaction();
+		SleuthkitCase.CaseDbTransaction localTrans = tskDB.beginTransaction();
 		try {
 			alterTable(tableName, alterSQL, localTrans);
 			localTrans.commit();
@@ -310,7 +309,7 @@ public final class CaseDbAccessManager {
 	 * 
 	 * @throws TskCoreException 
 	 */
-	public void alterTable(final String tableName, final String alterSQL, final CaseDbTransaction transaction) throws TskCoreException {
+	public void alterTable(final String tableName, final String alterSQL, final SleuthkitCase.CaseDbTransaction transaction) throws TskCoreException {
 
 		validateTableName(tableName);
 		validateSQL(alterSQL);
@@ -388,7 +387,7 @@ public final class CaseDbAccessManager {
 				? "RESET (n_distinct)"
 				: "SET (n_distinct = " + BigDecimal.valueOf(nDistinct).toPlainString() + ")";
 		String sql = "ALTER TABLE " + tableName + " ALTER COLUMN " + columnName + " " + option;
-		CaseDbTransaction transaction = tskDB.beginTransaction();
+		SleuthkitCase.CaseDbTransaction transaction = tskDB.beginTransaction();
 		try {
 			try (Statement statement = transaction.getConnection().createStatement()) {
 				statement.execute("SET LOCAL lock_timeout = '10s'");
@@ -494,7 +493,7 @@ public final class CaseDbAccessManager {
 	 */
 	public long insert(final String tableName, final String sql) throws TskCoreException {
 		
-		CaseDbTransaction localTrans = tskDB.beginTransaction();
+		SleuthkitCase.CaseDbTransaction localTrans = tskDB.beginTransaction();
 		try {
 			long rowId = insert(tableName, sql, localTrans);
 			localTrans.commit();
@@ -528,7 +527,7 @@ public final class CaseDbAccessManager {
 	 *
 	 * @throws TskCoreException
 	 */
-	public long insert(final String tableName, final String sql, final CaseDbTransaction transaction) throws TskCoreException {
+	public long insert(final String tableName, final String sql, final SleuthkitCase.CaseDbTransaction transaction) throws TskCoreException {
 		long rowId = 0;
 
 		validateTableName(tableName);
@@ -577,7 +576,7 @@ public final class CaseDbAccessManager {
 	 */
 	public long insertOrUpdate(final String tableName, final String sql) throws TskCoreException {
 		
-		CaseDbTransaction localTrans = tskDB.beginTransaction();
+		SleuthkitCase.CaseDbTransaction localTrans = tskDB.beginTransaction();
 		try {
 			long rowId = insertOrUpdate(tableName, sql, localTrans);
 			localTrans.commit();
@@ -611,7 +610,7 @@ public final class CaseDbAccessManager {
 	 *
 	 * @throws TskCoreException
 	 */
-	public long insertOrUpdate(final String tableName, final String sql, final CaseDbTransaction transaction) throws TskCoreException {
+	public long insertOrUpdate(final String tableName, final String sql, final SleuthkitCase.CaseDbTransaction transaction) throws TskCoreException {
 		long rowId = 0;
 
 		validateTableName(tableName);
@@ -657,7 +656,7 @@ public final class CaseDbAccessManager {
 	 * @throws TskCoreException
 	 */
 	@Beta
-	public CaseDbPreparedStatement prepareUpdate(String tableName, String sql, CaseDbTransaction trans) throws TskCoreException {
+	public CaseDbPreparedStatement prepareUpdate(String tableName, String sql, SleuthkitCase.CaseDbTransaction trans) throws TskCoreException {
 		validateTableName(tableName);
 		validateSQL(sql);
 
@@ -703,7 +702,7 @@ public final class CaseDbAccessManager {
 	 * @throws TskCoreException
 	 */
 	public void update(final String tableName, final String sql) throws TskCoreException {
-		CaseDbTransaction localTrans = tskDB.beginTransaction();
+		SleuthkitCase.CaseDbTransaction localTrans = tskDB.beginTransaction();
 		try {
 			update(tableName, sql, localTrans);
 			localTrans.commit();
@@ -730,7 +729,7 @@ public final class CaseDbAccessManager {
 	 * 
 	 * @throws TskCoreException
 	 */
-	public void update(final String tableName, final String sql, CaseDbTransaction transaction ) throws TskCoreException {
+	public void update(final String tableName, final String sql, SleuthkitCase.CaseDbTransaction transaction ) throws TskCoreException {
 		
 		validateTableName(tableName);
 		validateSQL(sql);
@@ -819,7 +818,7 @@ public final class CaseDbAccessManager {
 	 * @throws TskCoreException
 	 */
 	@Beta
-	public CaseDbPreparedStatement prepareSelect(String sql, CaseDbTransaction trans) throws TskCoreException {
+	public CaseDbPreparedStatement prepareSelect(String sql, SleuthkitCase.CaseDbTransaction trans) throws TskCoreException {
 		validateSQL(sql);
 
 		String selectSQL = "SELECT " + sql; // NON-NLS
@@ -958,7 +957,7 @@ public final class CaseDbAccessManager {
 	 * @throws TskCoreException
 	 */
 	@Beta
-	public CaseDbPreparedStatement prepareInsert(String tableName, String sql, CaseDbTransaction trans) throws TskCoreException {
+	public CaseDbPreparedStatement prepareInsert(String tableName, String sql, SleuthkitCase.CaseDbTransaction trans) throws TskCoreException {
 		return prepareInsert(tableName, sql, InsertConflict.IGNORE, trans);
 	}
 
@@ -1001,7 +1000,7 @@ public final class CaseDbAccessManager {
 	 * @throws TskCoreException
 	 */
 	@Beta
-	public CaseDbPreparedStatement prepareInsert(String tableName, String sql, InsertConflict conflict, CaseDbTransaction trans) throws TskCoreException {
+	public CaseDbPreparedStatement prepareInsert(String tableName, String sql, InsertConflict conflict, SleuthkitCase.CaseDbTransaction trans) throws TskCoreException {
 		validateTableName(tableName);
 		validateSQL(sql);
 
@@ -1341,7 +1340,7 @@ public final class CaseDbAccessManager {
 		 * @throws SQLException
 		 * @throws TskCoreException
 		 */
-		private CaseDbPreparedStatement(StatementType type, String query, CaseDbTransaction trans) throws SQLException, TskCoreException {		
+		private CaseDbPreparedStatement(StatementType type, String query, SleuthkitCase.CaseDbTransaction trans) throws SQLException, TskCoreException {		
 			this.lockType = LockType.NONE;
 			this.connection = trans.getConnection();
 			this.preparedStatement = connection.getPreparedStatement(query, Statement.NO_GENERATED_KEYS);

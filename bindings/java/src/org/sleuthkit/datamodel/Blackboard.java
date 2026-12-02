@@ -46,7 +46,6 @@ import java.util.logging.Logger;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
 import org.sleuthkit.datamodel.BlackboardAttribute.TSK_BLACKBOARD_ATTRIBUTE_VALUE_TYPE;
-import org.sleuthkit.datamodel.SleuthkitCase.CaseDbConnection;
 import org.sleuthkit.datamodel.SleuthkitCase.CaseDbTransaction;
 import org.sleuthkit.datamodel.TskData.DbType;
 import org.sleuthkit.datamodel.TskData.ObjectType;
@@ -1384,7 +1383,7 @@ public final class Blackboard {
 				+ " AND arts.obj_id = " + sourceObjId;
 
 		caseDb.acquireSingleUserCaseReadLock();
-		try (SleuthkitCase.CaseDbConnection connection = caseDb.getConnection();
+		try (CaseDbConnection connection = caseDb.getConnection();
 				Statement statement = connection.createStatement();
 				ResultSet resultSet = connection.executeQuery(statement, queryString);) {
 			if (resultSet.next()) {
@@ -1880,7 +1879,7 @@ public final class Blackboard {
 				+ "WHERE arts.data_source_obj_id = " + dataSourceObjId;
 
 		caseDb.acquireSingleUserCaseReadLock();
-		try (SleuthkitCase.CaseDbConnection connection = caseDb.getConnection();
+		try (CaseDbConnection connection = caseDb.getConnection();
 				Statement statement = connection.createStatement();
 				ResultSet resultSet = connection.executeQuery(statement, queryString);) {
 
@@ -2229,7 +2228,7 @@ public final class Blackboard {
 		}
 
 		caseDb.acquireSingleUserCaseReadLock();
-		try (SleuthkitCase.CaseDbConnection connection = caseDb.getConnection();
+		try (CaseDbConnection connection = caseDb.getConnection();
 				Statement statement = connection.createStatement();
 				ResultSet resultSet = connection.executeQuery(statement, queryString);) {
 			long count = 0;
