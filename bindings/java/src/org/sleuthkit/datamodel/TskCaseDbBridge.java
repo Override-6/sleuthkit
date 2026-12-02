@@ -68,6 +68,17 @@ class TskCaseDbBridge {
     private final Map<Long, Long> fsIdToRootDir = new HashMap<>();
     private final Map<Long, TskData.TSK_FS_TYPE_ENUM> fsIdToFsType = new HashMap<>();
     private final Map<ParentCacheKey, Long> parentDirCache = new HashMap<>();
+    /*
+     * How far adding files is: the inodes that were seen of those of the file
+     * systems. Each inode gives a number of files, with the streams of the
+     * file, so the number of files is projected from the number per inode so far.
+     */
+    private static final long MAX_INODES_TRACKED = 64L * 1024 * 1024;
+    private final Map<Long, java.util.BitSet> seenInodes = new HashMap<>();
+    private final Map<Long, Long> firstInodes = new HashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong totalInodes = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong distinctInodes = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong filesAdded = new java.util.concurrent.atomic.AtomicLong();
     
     private final Map<String, OsAccount> ownerIdToAccountMap = new HashMap<>();
 	
@@ -413,6 +424,13 @@ class TskCaseDbBridge {
                     rootInum, firstInum, lastInum, null, trans);
             commitTransaction();
             fsIdToFsType.put(fs.getId(), TskData.TSK_FS_TYPE_ENUM.valueOf(fsType));
+            // The number of inodes is close to the number of files, and tells how far adding them is.
+            long inodes = lastInum - firstInum + 1;
+            if (inodes > 0 && inodes <= MAX_INODES_TRACKED) {
+                seenInodes.put(fs.getId(), new java.util.BitSet((int) inodes));
+                firstInodes.put(fs.getId(), firstInum);
+                totalInodes.addAndGet(inodes);
+            }
             return fs.getId();
         } catch (TskCoreException ex) {
             logger.log(Level.SEVERE, "Error adding file system to the database - parent object ID: " + parentObjId
@@ -463,6 +481,39 @@ class TskCaseDbBridge {
      * 
      * @return 0 if successful, -1 if not
      */
+    /**
+     * Notes that a file of an inode was seen.
+     */
+    private void noteInode(long fsObjId, long metaAddr) {
+        java.util.BitSet seen = seenInodes.get(fsObjId);
+        if (seen != null) {
+            long index = metaAddr - firstInodes.get(fsObjId);
+            if (index >= 0 && index < Integer.MAX_VALUE && !seen.get((int) index)) {
+                seen.set((int) index);
+                distinctInodes.incrementAndGet();
+            }
+        }
+    }
+
+    /**
+     * Projects the number of files that are going to be added from how many
+     * were added for the inodes that were seen.
+     *
+     * @return The projected number of files, or 0 if the file systems are not
+     *         known.
+     */
+    private long projectedFiles(long added) {
+        long total = totalInodes.get();
+        long distinct = distinctInodes.get();
+        if (total <= 0) {
+            return 0;
+        }
+        if (distinct < 1000) {
+            return Math.max(added, total);
+        }
+        return Math.max(added, added * total / distinct);
+    }
+
     long addFile(long parentObjId, 
         long fsObjId, long dataSourceObjId,
         int fsType,
@@ -475,6 +526,8 @@ class TskCaseDbBridge {
         String escaped_path, String extension, 
         long seq, long parMetaAddr, long parSeq, String ownerUid) {
         
+        noteInode(fsObjId, metaAddr);
+
         // Add the new file to the list
         batchedFiles.add(new FileInfo(parentObjId,
                 fsObjId, dataSourceObjId,
@@ -558,6 +611,8 @@ class TskCaseDbBridge {
             }
             try {
                 addDataSourceCallbacks.onFilesAdded(newObjIds);
+                long added = filesAdded.addAndGet(newObjIds.size());
+                addDataSourceCallbacks.onProgress(added, projectedFiles(added));
 			} catch (Exception ex) {
                 // Exception firewall to prevent unexpected return to the native code
                 logger.log(Level.SEVERE, "Unexpected error from files added callback", ex);

@@ -30,4 +30,20 @@ public interface AddDataSourceCallbacks {
      * @param fileObjectIds List of file object IDs.
      */
     void onFilesAdded(List<Long> fileObjectIds);
+
+    /**
+     * Called after each batch of files is added, with how far the process is.
+     * The number of files to add is not known before they are added, so it
+     * is projected from the inodes of the file systems that were found: the
+     * number of files added per inode seen so far, for all of the inodes. The
+     * projection changes as the files are added, and the number of files added
+     * can go over it. May be called from a thread
+     * that holds the lock of the case database, so it should return quickly.
+     *
+     * @param filesAdded     The number of files added so far.
+     * @param estimatedFiles The estimated number of files to add, or 0 if no
+     *                       file system was found yet.
+     */
+    default void onProgress(long filesAdded, long estimatedFiles) {
+    }
 }
