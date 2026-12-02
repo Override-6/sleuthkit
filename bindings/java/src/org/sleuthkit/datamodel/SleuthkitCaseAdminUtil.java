@@ -36,6 +36,20 @@ public final class SleuthkitCaseAdminUtil {
 	}
 
 	/**
+	 * Deletes a data source from a case database, and reports how far the
+	 * deletion is.
+	 *
+	 * @param caseDB          The case database.
+	 * @param dataSourceObjID The object ID of the data source to be deleted.
+	 * @param progress        Gets the progress of the deletion, may be null.
+	 *
+	 * @throws TskCoreException If there is an error deleting the data source.
+	 */
+	public static void deleteDataSource(SleuthkitCase caseDB, long dataSourceObjID, DataSourceDeletionProgress progress) throws TskCoreException {
+		caseDB.deleteDataSource(dataSourceObjID, progress);
+	}
+
+	/**
 	 * Prevent instantiation of this utility class.
 	 */
 	private SleuthkitCaseAdminUtil() {

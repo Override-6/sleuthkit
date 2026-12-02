@@ -216,7 +216,7 @@ public class Report implements Content {
 	@Override
 	public Content getParent() throws TskCoreException {
 		if (parent == null) {
-			SleuthkitCase.ObjectInfo parentInfo;
+			ObjectInfo parentInfo;
 			parentInfo = db.getParentInfo(this);
 			if (parentInfo == null) {
 				parent = null;
