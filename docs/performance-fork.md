@@ -250,6 +250,102 @@ typed file back to unknown.
 **Checked.** A test saving through two copies of a record failed before the
 change and passes after it, and the next complete run kept all 20 types.
 
+## 8. Deleting a data source
+
+**Problem.** Deleting a data source of a SQLite case, 714,000 files, took hours.
+`DELETE FROM tsk_objects WHERE obj_id = <data source>` follows the foreign keys
+with `ON DELETE CASCADE` one row at a time, and where the column that refers to
+the deleted row has no index SQLite reads the whole table for each deleted row.
+`tsk_events` (1.3 million rows) refers to `tsk_event_descriptions` (335,000 rows)
+through `event_description_id`, and the only index that has that column has it
+second, behind `event_type_id`, so it cannot be used to find the events of a
+description: about 450 billion rows read.
+
+**Change.**
+- `ForeignKeyIndexes` makes, for the time of the delete transaction, an index
+  for each single column foreign key that has none (an index that starts with
+  the column, or the row id of the table, counts), in the tables that have rows,
+  and drops them before the commit. The schema is not changed.
+- `DataSourceDeletion` deletes in the order of the dependencies, with a statement
+  for many rows each: the events of the timeline, their descriptions, the files
+  in chunks of 50,000 (by deleting their objects, which deletes the files and
+  everything that refers to them, and the files below a folder), and then what is
+  left of the data source. It is one transaction. PostgreSQL keeps the single
+  statement.
+- `SleuthkitCaseAdminUtil.deleteDataSource(case, id, progress)` takes a
+  `DataSourceDeletionProgress`, which is told the stage (`PREPARING`, `TIMELINE`,
+  `FILES`, `FINISHING`) and, for the files, how many are done of how many. A
+  receiver that throws does not stop the deletion.
+
+**Measured** (714,000 files, deleted data source passes the integrity check):
+
+| Way | Time |
+|---|---|
+| One statement | not finished after 10 minutes (stopped) |
+| One statement, temporary indexes | 162 s |
+| Steps, temporary indexes | 73 to 78 s |
+
+The two ways that finished left the same case database, table by table (57
+tables). `DataSourceDeletionTest` and `ForeignKeyIndexesTest` test it.
+
+## 9. Progress of adding files
+
+`AddDataSourceCallbacks.onProgress(filesAdded, estimatedFiles)` is called after
+each batch of files is written; the default does nothing. The number of files is
+not known in advance and is not the number of inodes (305,000 inodes of an NTFS
+file system gave 715,000 files). `TskCaseDbBridge` keeps, for each file system, a
+bit set of the inodes that were seen, and projects the number of files from the
+files added per inode seen so far, for all of the inodes, once 1,000 inodes were
+seen (the number of inodes before that). File systems of more than 64 million
+inodes are not followed. In a run of 46 s the projection was within 4 % of the
+real number at the end (`ProjectedFilesTest`).
+
+## 10. Giving other writers a turn while adding files
+
+A batch of 10,000 files is written in one transaction because that is the
+fastest way (section 3). When other threads wait for the case database, as the
+analysis of the files does while a data source is streamed into ingest, the
+batch is written in transactions of 2,000 files, in order, and the writing stops
+at the first part that fails. Without waiting threads there is one transaction as
+before. The case databases of adding the same image with and without a thread
+that asks for the lock all of the time are the same table by table (56 of 57
+tables identical, the 57th has the time at which the data source was added). In
+that test the other thread got the same number of turns per second (about 90)
+with 2,000 and with 10,000, so the benefit of the smaller batches is not shown
+by it.
+
+## 11. `SleuthkitCase.java` is several files
+
+`SleuthkitCase.java` had 17,000 lines. It is now 776 lines. Its methods, moved
+unchanged, are in a chain of abstract classes that it extends, one per subject:
+`CaseDbConnections`, `CaseDbManagers`, `CaseDbInitialization`,
+`CaseDbSchemaUpgrades` (3 files), `CaseDbAccess`, `CaseDbDataSources`,
+`CaseDbArtifactQueries` (2), `CaseDbArtifactAttributes`, `CaseDbArtifactCreation`,
+`CaseDbContentQueries` (2), `CaseDbAddContent` (4), `CaseDbFileQueries` (2),
+`CaseDbFileResults`, `CaseDbUpdates` (2), `CaseDbTags` (2),
+`CaseDbReportsAndIngestJobs` and `CaseDbObserversAndDeprecated`, on top of
+`SleuthkitCaseBase`, which has the fields. No file has 1,000 lines. The
+connection classes, `PREPARED_STATEMENT`, `ObjectInfo`, `DbCommand`,
+`CarvedFileDirInfo` and `RootDirectoryKey` are files of their own.
+`SleuthkitCase.java` keeps the constructors and the nested types that are public
+(`CaseDbTransaction`, `CaseDbQuery`, `ErrorObserver`, `NewFileSystemFileRequest`).
+
+**API.** All of the 271 public and protected members, with their types, are the
+same, checked by reflection on the compiled classes; the methods that come from
+the layers are bridge methods in `SleuthkitCase`, so code that was built against
+the old class is called the same way. Code in the package that imported
+`SleuthkitCase.CaseDbConnection` imports the top level class.
+
+**Behavior.** The case databases of adding an image (with and without waiting
+threads) and of deleting a data source are the same, table by table, as before
+the split. `SleuthkitCaseStructureTest` checks the public methods, the nested
+types and the length of the files.
+
+**Cost.** The layers are a chain, not independent parts: a method of one layer
+calls those of others, and 98 abstract declarations in `SleuthkitCaseBase` let the
+lower layers call methods defined higher up. A design with objects for the
+subjects, which `SleuthkitCase` uses, would be cleaner and is a larger change.
+
 ## Verification
 
 - **Same content.** The case database of the original code and of the new code
