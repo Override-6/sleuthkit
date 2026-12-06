@@ -16,6 +16,7 @@
 package org.sleuthkit.datamodel;
 
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -36,13 +37,25 @@ import java.util.logging.Logger;
  * different replicas run in parallel. The data read is the same, since the
  * replicas open the same image, pool and file system.
  *
- * The first replica is the handles that the rest of the data model has. The
+ * An APFS container has one pool and several volumes (file systems), all
+ * opened on that pool. The block cache that must not be shared is the one of
+ * the pool, so a replica is a chain of an image and a pool, and the volumes
+ * share the chains of their pool: each volume only opens its own file system
+ * on each chain. There are {@link #REPLICA_COUNT} chains for a pool, however
+ * many volumes it has. (Opening the whole chain for each volume used a
+ * number of image caches and handles that was the number of volumes times
+ * more, and made the process use many GB of memory.) A chain has one lock,
+ * which a thread holds for everything that it does through the chain, whatever
+ * the volume, as all of the volumes use the one pool of the chain.
+ *
+ * The first chain is the handles that the rest of the data model has. The
  * others are opened when needed, and closed when the case is closed. If one
- * can't be opened, reads go through the replicas that are open.
+ * can't be opened, reads go through the chains that are open.
  *
  * Locking: a thread holds the JNI read lock of {@link SleuthkitJNI} and then
- * the lock of a replica, never the other way round, and never takes the lock
- * of the handle cache while it holds the lock of a replica.
+ * the lock of a chain, never the other way round, never holds the locks of two
+ * chains, and never takes the lock of the handle cache while it holds the lock
+ * of a chain.
  */
 final class ApfsReplicas {
 
@@ -57,6 +70,8 @@ final class ApfsReplicas {
 
     private static final Map<Long, ApfsReplicas> BY_FS_HANDLE = new ConcurrentHashMap<>();
     private static final Map<Long, PoolFile> BY_FILE_HANDLE = new ConcurrentHashMap<>();
+    /** The chains of each pool, by the handle of the pool that the data model opened. */
+    private static final Map<Long, PoolChains> BY_POOL_HANDLE = new ConcurrentHashMap<>();
 
     private static int replicaCount() {
         int count = Math.max(2, Math.min(8, Runtime.getRuntime().availableProcessors() / 2));
@@ -72,16 +87,53 @@ final class ApfsReplicas {
     }
 
     /**
-     * One replica: the handles of the chain, and the lock for reads through
-     * it.
+     * One replica of a pool: an image and a pool opened on it, and the lock
+     * for what is read through them, by any of the volumes of the pool.
+     */
+    private static final class Chain {
+
+        final ReentrantLock lock = new ReentrantLock();
+        long imageHandle;
+        long poolHandle;
+        /** The images of the volumes of the pool, closed after the pool. */
+        final List<Long> poolImageHandles = new ArrayList<>();
+        boolean open;
+        boolean failed;
+    }
+
+    /**
+     * The chains of a pool, shared by its volumes.
+     */
+    private static final class PoolChains {
+
+        final Chain[] chains = new Chain[REPLICA_COUNT];
+        final String[] imagePaths;
+        final int sectorSize;
+        final long poolOffset;
+        /** The volumes registered and not closed yet. Changed with the JNI write lock held. */
+        int volumes;
+
+        PoolChains(long poolHandle, String[] imagePaths, int sectorSize, long poolOffset) {
+            this.imagePaths = imagePaths;
+            this.sectorSize = sectorSize;
+            this.poolOffset = poolOffset;
+            for (int i = 0; i < chains.length; i++) {
+                chains[i] = new Chain();
+            }
+            // The first chain is what the data model opened.
+            chains[0].poolHandle = poolHandle;
+            chains[0].open = true;
+        }
+    }
+
+    /**
+     * What a volume has in a replica: its file system, opened on the pool of
+     * the chain.
      */
     private static final class Slot {
 
-        final ReentrantLock lock = new ReentrantLock();
         /** Handles of files to close, left by threads that did not want to wait for the lock. */
         final java.util.concurrent.ConcurrentLinkedQueue<Long> pendingClose = new java.util.concurrent.ConcurrentLinkedQueue<>();
-        long imageHandle;
-        long poolHandle;
         long poolImageHandle;
         long fsHandle;
         boolean open;
@@ -111,18 +163,16 @@ final class ApfsReplicas {
         }
     }
 
-    private final String[] imagePaths;
-    private final int sectorSize;
-    private final long poolOffset;
+    private final PoolChains poolChains;
+    private final long poolHandle;
     private final long poolBlock;
     private final long fsOffset;
     private final Slot[] slots;
     private final Set<PoolFile> files = ConcurrentHashMap.newKeySet();
 
-    private ApfsReplicas(long fsHandle, String[] imagePaths, int sectorSize, long poolOffset, long poolBlock, long fsOffset) {
-        this.imagePaths = imagePaths;
-        this.sectorSize = sectorSize;
-        this.poolOffset = poolOffset;
+    private ApfsReplicas(long fsHandle, PoolChains poolChains, long poolHandle, long poolBlock, long fsOffset) {
+        this.poolChains = poolChains;
+        this.poolHandle = poolHandle;
         this.poolBlock = poolBlock;
         this.fsOffset = fsOffset;
         this.slots = new Slot[REPLICA_COUNT];
@@ -133,13 +183,20 @@ final class ApfsReplicas {
         slots[0].open = true;
     }
 
+    private ReentrantLock lockOf(int index) {
+        return poolChains.chains[index].lock;
+    }
+
     /**
      * Makes the replicas of a file system of a pool, whose handle is the
      * first. Does nothing if replicas are off.
      */
-    static void register(long fsHandle, String[] imagePaths, int sectorSize, long poolOffset, long poolBlock, long fsOffset) {
+    static void register(long fsHandle, long poolHandle, String[] imagePaths, int sectorSize, long poolOffset, long poolBlock, long fsOffset) {
         if (REPLICA_COUNT > 1 && imagePaths != null) {
-            BY_FS_HANDLE.put(fsHandle, new ApfsReplicas(fsHandle, imagePaths.clone(), sectorSize, poolOffset, poolBlock, fsOffset));
+            PoolChains chains = BY_POOL_HANDLE.computeIfAbsent(poolHandle,
+                    key -> new PoolChains(poolHandle, imagePaths.clone(), sectorSize, poolOffset));
+            chains.volumes++;
+            BY_FS_HANDLE.put(fsHandle, new ApfsReplicas(fsHandle, chains, poolHandle, poolBlock, fsOffset));
         }
     }
 
@@ -175,20 +232,21 @@ final class ApfsReplicas {
         try {
             SleuthkitJNI.saveFileMetaDataTextNat(fileHandle(file, index), path);
         } finally {
-            slots[index].lock.unlock();
+            lockOf(index).unlock();
         }
     }
 
     /**
      * Takes the lock of the first replica, for what uses the first handles
-     * directly.
+     * directly. It is the lock of the first chain, that the other volumes of
+     * the pool use too.
      */
     void lockFirst() {
-        slots[0].lock.lock();
+        lockOf(0).lock();
     }
 
     void unlockFirst() {
-        slots[0].lock.unlock();
+        lockOf(0).unlock();
     }
 
     /**
@@ -211,7 +269,7 @@ final class ApfsReplicas {
             long handle = fileHandle(file, index);
             return SleuthkitJNI.readFileFromStart(handle, buffer, offset, len);
         } finally {
-            slots[index].lock.unlock();
+            lockOf(index).unlock();
         }
     }
 
@@ -223,7 +281,7 @@ final class ApfsReplicas {
         try {
             return SleuthkitJNI.readFileFromSlack(fileHandle(file, index), buffer, offset, len);
         } finally {
-            slots[index].lock.unlock();
+            lockOf(index).unlock();
         }
     }
 
@@ -237,26 +295,26 @@ final class ApfsReplicas {
             if (file.handles.get(i) == 0) {
                 continue; // not open in this replica: do not wait for the lock of a replica that is reading
             }
-            Slot slot = slots[i];
             long handle = file.handles.getAndSet(i, 0);
             if (handle == 0) {
                 continue;
             }
-            if (slot.lock.tryLock()) {
+            ReentrantLock lock = lockOf(i);
+            if (lock.tryLock()) {
                 try {
                     SleuthkitJNI.closeFileNat(handle);
                 } finally {
-                    slot.lock.unlock();
+                    lock.unlock();
                 }
             } else {
                 // The replica is reading: closing does not wait for it, the
-                // next thread that holds its lock closes the handle.
-                slot.pendingClose.add(handle);
+                // next thread of this volume that holds its lock closes the handle.
+                slots[i].pendingClose.add(handle);
             }
         }
     }
 
-    /** Closes the handles that were left to close; the caller holds the lock of the slot. */
+    /** Closes the handles that were left to close; the caller holds the lock of the chain of the slot. */
     private static void closePending(Slot slot) {
         Long handle;
         while ((handle = slot.pendingClose.poll()) != null) {
@@ -272,65 +330,80 @@ final class ApfsReplicas {
         int preferred = (int) (Thread.currentThread().threadId() % count);
         for (int i = 0; i < count; i++) {
             int index = (preferred + i) % count;
-            Slot slot = slots[index];
-            if (slot.failed) {
+            if (slots[index].failed || poolChains.chains[index].failed) {
                 continue;
             }
-            if (slot.lock.tryLock()) {
-                if (ensureOpen(slot)) {
-                    closePending(slot);
+            ReentrantLock lock = lockOf(index);
+            if (lock.tryLock()) {
+                if (ensureOpen(index)) {
+                    closePending(slots[index]);
                     return index;
                 }
-                slot.lock.unlock();
+                lock.unlock();
             }
         }
         // All are busy: wait for the preferred one, or the first, which is always open.
-        int index = slots[preferred].failed ? 0 : preferred;
-        slots[index].lock.lock();
-        if (!ensureOpen(slots[index])) {
-            slots[index].lock.unlock();
+        int index = (slots[preferred].failed || poolChains.chains[preferred].failed) ? 0 : preferred;
+        lockOf(index).lock();
+        if (!ensureOpen(index)) {
+            lockOf(index).unlock();
             index = 0;
-            slots[0].lock.lock();
+            lockOf(0).lock();
         }
         closePending(slots[index]);
         return index;
     }
 
     /**
-     * Opens the chain of handles of a replica, with the lock of the replica
-     * held.
+     * Opens what a replica needs for this volume, with the lock of the chain
+     * held: the chain (image and pool) if no volume opened it yet, and the file
+     * system of this volume on it.
      */
-    private boolean ensureOpen(Slot slot) {
+    private boolean ensureOpen(int index) {
+        Slot slot = slots[index];
+        Chain chain = poolChains.chains[index];
         if (slot.open) {
             return true;
         }
-        if (slot.failed) {
+        if (slot.failed || chain.failed) {
             return false;
         }
-        long image = 0;
-        long pool = 0;
+        if (!chain.open) {
+            long image = 0;
+            long pool = 0;
+            try {
+                image = SleuthkitJNI.openImgNat(poolChains.imagePaths, poolChains.imagePaths.length, poolChains.sectorSize);
+                pool = SleuthkitJNI.openPoolNat(image, poolChains.poolOffset);
+                chain.imageHandle = image;
+                chain.poolHandle = pool;
+                chain.open = true;
+            } catch (TskCoreException | RuntimeException ex) {
+                logger.log(Level.WARNING, "Could not open a replica of an APFS pool, reads go through the others.", ex); //NON-NLS
+                chain.failed = true;
+                if (pool != 0) {
+                    SleuthkitJNI.closePoolNat(pool);
+                }
+                if (image != 0) {
+                    SleuthkitJNI.closeImgNat(image);
+                }
+                return false;
+            }
+        }
         long poolImage = 0;
         try {
-            image = SleuthkitJNI.openImgNat(imagePaths, imagePaths.length, sectorSize);
-            pool = SleuthkitJNI.openPoolNat(image, poolOffset);
-            poolImage = SleuthkitJNI.getImgInfoForPoolNat(pool, poolBlock);
-            slot.fsHandle = SleuthkitJNI.openFsNat(poolImage, fsOffset);
-            slot.imageHandle = image;
-            slot.poolHandle = pool;
+            poolImage = SleuthkitJNI.getImgInfoForPoolNat(chain.poolHandle, poolBlock);
+            long fs = SleuthkitJNI.openFsNat(poolImage, fsOffset);
             slot.poolImageHandle = poolImage;
+            slot.fsHandle = fs;
+            // Closed with the chain, after its pool, as the first chain is.
+            chain.poolImageHandles.add(poolImage);
             slot.open = true;
             return true;
         } catch (TskCoreException | RuntimeException ex) {
             logger.log(Level.WARNING, "Could not open a replica of an APFS file system, reads go through the others.", ex); //NON-NLS
             slot.failed = true;
             if (poolImage != 0) {
-                SleuthkitJNI.closeImgNat(poolImage);
-            }
-            if (pool != 0) {
-                SleuthkitJNI.closePoolNat(pool);
-            }
-            if (image != 0) {
-                SleuthkitJNI.closeImgNat(image);
+                chain.poolImageHandles.add(poolImage);
             }
             return false;
         }
@@ -346,9 +419,11 @@ final class ApfsReplicas {
     }
 
     /**
-     * Closes all of the replicas but the first, and what is open in them. The
-     * first is closed with the rest of the handles of the case. The caller
-     * holds the JNI write lock, so no thread is reading.
+     * Closes what a volume has in the replicas other than the first: its
+     * files and its file system. When it is the last volume of its pool, the
+     * pools and images of the chains are closed too. The first chain is closed
+     * with the rest of the handles of the case. The caller holds the JNI write
+     * lock, so no thread is reading.
      */
     static void closeFor(long fsHandle) {
         ApfsReplicas replicas = BY_FS_HANDLE.remove(fsHandle);
@@ -368,14 +443,28 @@ final class ApfsReplicas {
         for (Slot slot : replicas.slots) {
             closePending(slot);
         }
+        // File systems are closed before the pools they are opened on.
         for (int i = 1; i < replicas.slots.length; i++) {
             Slot slot = replicas.slots[i];
             if (slot.open) {
                 SleuthkitJNI.closeFsNat(slot.fsHandle);
-                SleuthkitJNI.closePoolNat(slot.poolHandle);
-                SleuthkitJNI.closeImgNat(slot.poolImageHandle);
-                SleuthkitJNI.closeImgNat(slot.imageHandle);
                 slot.open = false;
+            }
+        }
+        PoolChains chains = replicas.poolChains;
+        chains.volumes--;
+        if (chains.volumes <= 0) {
+            BY_POOL_HANDLE.remove(replicas.poolHandle);
+            for (int i = 1; i < chains.chains.length; i++) {
+                Chain chain = chains.chains[i];
+                if (chain.open) {
+                    SleuthkitJNI.closePoolNat(chain.poolHandle);
+                    for (Long poolImage : chain.poolImageHandles) {
+                        SleuthkitJNI.closeImgNat(poolImage);
+                    }
+                    SleuthkitJNI.closeImgNat(chain.imageHandle);
+                    chain.open = false;
+                }
             }
         }
     }

@@ -1298,7 +1298,7 @@ public class SleuthkitJNI {
 					Object[] imageInfo = imageOpenInfo.get(imgHandle);
 					Long poolOffset = poolOffsets.get(poolHandle);
 					if (imageInfo != null && poolOffset != null) {
-						ApfsReplicas.register(fsHandle, (String[]) imageInfo[0], (Integer) imageInfo[1], poolOffset, poolBlock, fsOffset);
+						ApfsReplicas.register(fsHandle, poolHandle, (String[]) imageInfo[0], (Integer) imageInfo[1], poolOffset, poolBlock, fsOffset);
 					}
 				}
 			}
