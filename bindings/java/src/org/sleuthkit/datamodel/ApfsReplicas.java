@@ -327,7 +327,8 @@ final class ApfsReplicas {
      */
     private int acquire() {
         int count = slots.length;
-        int preferred = (int) (Thread.currentThread().threadId() % count);
+        // getId(), not threadId(): the data model is built for Java 17.
+        int preferred = (int) (Thread.currentThread().getId() % count);
         for (int i = 0; i < count; i++) {
             int index = (preferred + i) % count;
             if (slots[index].failed || poolChains.chains[index].failed) {
